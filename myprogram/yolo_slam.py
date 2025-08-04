@@ -163,9 +163,10 @@ def main(opt: argparse.Namespace):
         point_cloud = sl.Mat(pc_resolution.width, pc_resolution.height, sl.MAT_TYPE.F32_C4, sl.MEM.CPU)
         objects = sl.Objects()
         image_left = sl.Mat()
-        cam_w_pose = sl.Pose()
+        # cam_w_pose = sl.Pose()
         image_scale = (display_resolution.width/camera_config.resolution.width,display_resolution.height/camera_config.resolution.height)
 
+    # cam_w_pose = sl.Pose()
     objects = sl.Objects() 
     runtime_parameters = sl.RuntimeParameters()
     runtime_parameters.confidence_threshold = 50
@@ -233,11 +234,11 @@ def main(opt: argparse.Namespace):
 
                 if not opt.disable_gui:
                     zed.retrieve_measure(point_cloud, sl.MEASURE.XYZRGBA, sl.MEM.CPU, pc_resolution)
-                    zed.get_position(cam_w_pose, sl.REFERENCE_FRAME.WORLD)
+                    zed.get_position(camera_pose, sl.REFERENCE_FRAME.WORLD)
                     zed.retrieve_image(image_left, sl.VIEW.LEFT, sl.MEM.CPU, display_resolution)
                     image_render_left = image_left.get_data()
                     np.copyto(image_left_ocv,image_render_left)
-                    track_view_generator.generate_view(objects, image_left_ocv,image_scale ,cam_w_pose, image_track_ocv, objects.is_tracked)
+                    track_view_generator.generate_view(objects, image_left_ocv,image_scale ,camera_pose, image_track_ocv, objects.is_tracked)
                     global_image = cv2.hconcat([image_left_ocv,image_track_ocv])
                     viewery.updateData(point_cloud, objects)
 
