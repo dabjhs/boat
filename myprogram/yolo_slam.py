@@ -216,11 +216,44 @@ def main(opt: argparse.Namespace):
 
             roi_state = zed.get_region_of_interest_auto_detection_status()
             
-            # 描画対象の物体の相対座標（固定値）
+            # 描画対象の物体の相対座標（zedyoloによる座標）
             positions = [obj.position for obj in objects.object_list]
 
             for pos in positions:
                 viewer.add_marker(pos)
+            
+            # 物体検出の描画---
+            zed.retrieve_image(image_left, sl.VIEW.LEFT, sl.MEM.CPU)
+            image_ocv = image_left.get_data()
+            image_ocv = cv2.cvtColor(image_ocv, cv2.COLOR_RGBA2RGB) 
+
+            for obj in objects.object_list:
+                label = str(obj.label)
+                tracking_state = str(obj.tracking_state)
+
+                bbox = obj.bounding_box_2d
+                if bbox is not None and len(bbox) >= 4:
+                    pt1 = (int(bbox[0][0]), int(bbox[0][1]))
+                    pt2 = (int(bbox[2][0]), int(bbox[2][1]))
+
+                    color = (0, 255, 0) if obj.tracking_state == sl.OBJECT_TRACKING_STATE.OK else (0, 0, 255)
+                    cv2.rectangle(image_ocv, pt1, pt2, color, 2)
+                    # 距離を計算
+                    x, y, z = obj.position
+                    distance = (x**2 + y**2 + z**2)**0.5  # ユークリッド距離
+
+                    # 表示テキストを作成
+                    info_text = f"{label} {tracking_state} {distance:.2f}m"
+
+                    # 描画
+                    cv2.putText(image_ocv, info_text, (pt1[0], pt1[1] - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+
+
+            # ✅ 表示するウィンドウ追加
+            cv2.imshow("YOLO Detection", image_ocv)
+            cv2.waitKey(1)
+            # ----物体検出の描画
 
         else : 
             time.sleep(0.001)
