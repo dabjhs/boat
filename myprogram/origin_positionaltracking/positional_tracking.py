@@ -1,3 +1,4 @@
+# 任意のポイントを追加できた
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse

@@ -1,11 +1,10 @@
-# slamの挙動が不安定、guiを切り替えようとするとすぐにエラーになる。
+import ogl_viewer.tracking_viewer as gl
+import pyzed.sl as sl
+import argparse
+import time 
 import argparse
 import cv2
 import numpy as np
-import pyzed.sl as sl
-import ogl_viewer.tracking_viewer as glt
-import time 
-import ogl_viewer.viewer as gly
 import cv_viewer.tracking_viewer as cv_viewer
 
 def parse_args(init, opt):
@@ -48,7 +47,6 @@ def parse_args(init, opt):
 def main(opt: argparse.Namespace):
 
     print("Initializing Camera...")
-    zed = sl.Camera()
 
     input_type = sl.InputType()
     if opt.svo is not None:
@@ -59,27 +57,34 @@ def main(opt: argparse.Namespace):
     init_params.depth_mode = sl.DEPTH_MODE.NEURAL
     init_params.depth_maximum_distance = 50
     is_playback = opt.svo is not None and len(opt.svo) > 0 # Defines if an SVO is used
-    # init_params.camera_resolution = sl.RESOLUTION.HD720
     init_params.coordinate_units = sl.UNIT.METER
     init_params.coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP
     
     parse_args(init_params, opt)
 
+    zed = sl.Camera()
     status = zed.open(init_params)
     if status != sl.ERROR_CODE.SUCCESS:
-        print(f"Camera Open : {repr(status)}. Exit program.")
-        exit()
+        print("Camera Open", status, "Exit program.")
+        exit(1)
+
+    if len(opt.roi_mask_file) > 0:
+        mask_roi = sl.Mat()
+        err = mask_roi.read(opt.roi_mask_file)
+        if err == sl.ERROR_CODE.SUCCESS:
+            zed.set_region_of_interest(mask_roi, [sl.MODULE.ALL])
+        else:
+            print(f"Error loading Region of Interest file {opt.roi_mask_file}. Please check the path.")
     camera_configuration = zed.get_camera_information().camera_configuration
     print("Initializing Camera... DONE")
 
-    # Enable positional tracking module
-    print("Enabling Positional Tracking...")
-    positional_tracking_parameters = sl.PositionalTrackingParameters()
-    # If the camera is static in space, enabling this setting below provides better depth quality and faster computation
-    # positional_tracking_parameters.set_as_static = True
-    status = zed.enable_positional_tracking(positional_tracking_parameters)
+
+    tracking_params = sl.PositionalTrackingParameters() #set parameters for Positional Tracking
+    tracking_params.enable_imu_fusion = True
+    tracking_params.mode = sl.POSITIONAL_TRACKING_MODE.GEN_1
+    status = zed.enable_positional_tracking(tracking_params) #enable Positional Tracking
     if status != sl.ERROR_CODE.SUCCESS:
-        print(f"Positional Tracking enable : {repr(status)}. Exit program.")
+        print("[Sample] Enable Positional Tracking : "+repr(status)+". Exit program.")
         zed.close()
         exit()
     print("Enabling Positional Tracking... DONE")
@@ -98,30 +103,6 @@ def main(opt: argparse.Namespace):
         exit()
     print("Enabling Object Detection... DONE")
 
-    if status != sl.ERROR_CODE.SUCCESS:
-        print("Camera Open", status, "Exit program.")
-        exit(1)
-
-    if len(opt.roi_mask_file) > 0:
-        mask_roi = sl.Mat()
-        err = mask_roi.read(opt.roi_mask_file)
-        if err == sl.ERROR_CODE.SUCCESS:
-            zed.set_region_of_interest(mask_roi, [sl.MODULE.ALL])
-        else:
-            print(f"Error loading Region of Interest file {opt.roi_mask_file}. Please check the path.")
-
-    # positional tracking パラメータ
-    tracking_params = sl.PositionalTrackingParameters() #set parameters for Positional Tracking
-    tracking_params.enable_imu_fusion = True
-    tracking_params.mode = sl.POSITIONAL_TRACKING_MODE.GEN_1
-    status = zed.enable_positional_tracking(tracking_params) #enable Positional Tracking
-    if status != sl.ERROR_CODE.SUCCESS:
-        print("[Sample] Enable Positional Tracking : "+repr(status)+". Exit program.")
-        zed.close()
-        exit()
-
-    #-------
-
     # Setting custom OD runtime parameters
     detection_parameters_rt = sl.CustomObjectDetectionRuntimeParameters()
     # Default properties, apply to all object class
@@ -138,51 +119,55 @@ def main(opt: argparse.Namespace):
     props_dict[2].max_allowed_acceleration = 10 * 10
     detection_parameters_rt.object_class_detection_properties = props_dict
 
-    quit_bool = False
-    if not opt.disable_gui:
-        image_aspect_ratio = camera_configuration.resolution.width/camera_configuration.resolution.height
-        requested_low_res_w = min(1280, camera_configuration.resolution.width)
 
-        display_resolution = sl.Resolution(requested_low_res_w, requested_low_res_w/image_aspect_ratio)
-        image_scale = [display_resolution.width / camera_configuration.resolution.width,
-                       display_resolution.height / camera_configuration.resolution.height]
-        image_left_ocv = np.full((display_resolution.height, display_resolution.width, 4), [245, 239, 239,255], np.uint8)
+    image_aspect_ratio = camera_configuration.resolution.width/camera_configuration.resolution.height
+    requested_low_res_w = min(1280, camera_configuration.resolution.width)
 
-        # Utilities for tracks view
-        camera_config = zed.get_camera_information().camera_configuration
-        tracks_resolution = sl.Resolution(400, display_resolution.height)
-        track_view_generator = cv_viewer.TrackingViewer(tracks_resolution, camera_config.fps, init_params.depth_maximum_distance*1000, 2)
-        track_view_generator.set_camera_calibration(camera_config.calibration_parameters)
-        image_track_ocv = np.zeros((tracks_resolution.height, tracks_resolution.width, 4), np.uint8)
+    display_resolution = sl.Resolution(requested_low_res_w, requested_low_res_w/image_aspect_ratio)
+    image_scale = [display_resolution.width / camera_configuration.resolution.width,
+                    display_resolution.height / camera_configuration.resolution.height]
+    image_left_ocv = np.full((display_resolution.height, display_resolution.width, 4), [245, 239, 239,255], np.uint8)
 
-        # Will store the 2D image and tracklet views 
-        global_image = np.full((display_resolution.height, display_resolution.width+tracks_resolution.width, 4), [245, 239, 239,255], np.uint8)
-        viewery = gly.GLViewer()
-        pc_resolution = sl.Resolution(requested_low_res_w, requested_low_res_w / image_aspect_ratio) 
-        viewery.init(zed.get_camera_information().camera_model, pc_resolution, obj_param.enable_tracking)
-        point_cloud = sl.Mat(pc_resolution.width, pc_resolution.height, sl.MAT_TYPE.F32_C4, sl.MEM.CPU)
-        objects = sl.Objects()
-        image_left = sl.Mat()
-        # cam_w_pose = sl.Pose()
-        image_scale = (display_resolution.width/camera_config.resolution.width,display_resolution.height/camera_config.resolution.height)
+    # Utilities for tracks view
+    camera_config = zed.get_camera_information().camera_configuration
+    tracks_resolution = sl.Resolution(400, display_resolution.height)
+    track_view_generator = cv_viewer.TrackingViewer(tracks_resolution, camera_config.fps, init_params.depth_maximum_distance*1000, 2)
+    track_view_generator.set_camera_calibration(camera_config.calibration_parameters)
+    image_track_ocv = np.zeros((tracks_resolution.height, tracks_resolution.width, 4), np.uint8)
 
-    # cam_w_pose = sl.Pose()
-    objects = sl.Objects() 
-    runtime_parameters = sl.RuntimeParameters()
-    runtime_parameters.confidence_threshold = 50
-    window_name = "ZED | 3D View tracking"
-    gl_viewer_available = True
+    # Will store the 2D image and tracklet views 
+    global_image = np.full((display_resolution.height, display_resolution.width+tracks_resolution.width, 4), [245, 239, 239,255], np.uint8)
+    pc_resolution = sl.Resolution(requested_low_res_w, requested_low_res_w / image_aspect_ratio) 
+    point_cloud = sl.Mat(pc_resolution.width, pc_resolution.height, sl.MAT_TYPE.F32_C4, sl.MEM.CPU)
+    objects = sl.Objects()
+    image_left = sl.Mat()
+    cam_w_pose = sl.Pose()
+    image_scale = (display_resolution.width/camera_config.resolution.width,display_resolution.height/camera_config.resolution.height)
+
 
     runtime = sl.RuntimeParameters()
-    camera_pose = sl.Pose()
+    # camera_pose = sl.Pose()
+
+    # If there is a part of the image containing a static zone, the tracking accuracy will be significantly impacted
+    # The region of interest auto detection is a feature that can be used to remove such zone by masking the irrelevant area of the image.
+    # The region of interest can be loaded from a file :
     roi = sl.Mat()
     roi_name = "roi_mask.png"
+    #roi.read(roi_name)
+    #zed.set_region_of_interest(roi, [sl.MODULE.POSITIONAL_TRACKING])
+    # or alternatively auto detected at runtime:
     roi_param = sl.RegionOfInterestParameters()
+
+    # If the region of interest is not loaded from a file, the auto detection can be enabled
+    # if opt.roi_mask_file == "":
+    #     roi_param.auto_apply_module = {sl.MODULE.DEPTH, sl.MODULE.POSITIONAL_TRACKING}
+    #     zed.start_region_of_interest_auto_detection(roi_param)
+    #     print("[Sample]  Region Of Interest auto detection is running.")
 
     camera_info = zed.get_camera_information()
     # Create OpenGL viewer
-    viewert = glt.GLViewer()
-    viewert.init(camera_info.camera_model)
+    viewer = gl.GLViewer()
+    viewer.init(camera_info.camera_model)
     py_translation = sl.Translation()
     pose_data = sl.Transform()
 
@@ -191,85 +176,58 @@ def main(opt: argparse.Namespace):
 
     roi_state = sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.NOT_ENABLED
 
+
+    objects = sl.Objects() 
+    runtime_parameters = sl.RuntimeParameters()
+    runtime_parameters.confidence_threshold = 50
+
     # デバッグ用----
     err = zed.retrieve_measure(point_cloud, sl.MEASURE.XYZRGBA, sl.MEM.CPU, pc_resolution)
     if err != sl.ERROR_CODE.SUCCESS:
         print("[ERROR] retrieve_measure failed:", err)
 
     print("PC resolution:", pc_resolution.width, pc_resolution.height)
-    print("Image resolution:", camera_configuration.resolution.width, camera_configuration.resolution.height)
-    print("PC init:", point_cloud.is_init(), "Ptr:", point_cloud.get_pointer())
-    # ----
-
-    while 1:
-        while viewert.is_available():
-            if not opt.disable_gui and (zed.grab(runtime_parameters) != sl.ERROR_CODE.SUCCESS or quit_bool):
-                break
-            if opt.disable_gui and (zed.grab(runtime_parameters) != sl.ERROR_CODE.SUCCESS or quit_bool or not gl_viewer_available):
-                break
-
-            status = zed.retrieve_custom_objects(objects, detection_parameters_rt)
-            if status == sl.ERROR_CODE.SUCCESS and zed.grab(runtime) == sl.ERROR_CODE.SUCCESS: # positional trackingとyoloの両方のエラーコードを確認
-
-                tracking_state = zed.get_position(camera_pose,sl.REFERENCE_FRAME.WORLD) #Get the position of the camera in a fixed reference frame (the World Frame)
-                tracking_status = zed.get_positional_tracking_status()
-                
-                #Get rotation and translation and displays it
-                if tracking_state == sl.POSITIONAL_TRACKING_STATE.OK:
-                    rotation = camera_pose.get_rotation_vector()
-                    translation = camera_pose.get_translation(py_translation)
-                    text_rotation = str((round(rotation[0], 2), round(rotation[1], 2), round(rotation[2], 2)))
-                    text_translation = str((round(translation.get()[0], 2), round(translation.get()[1], 2), round(translation.get()[2], 2)))
-
-                pose_data = camera_pose.pose_data(sl.Transform())
-                viewert.updateData(pose_data, text_translation, text_rotation, tracking_status)
-
-                # If the region of interest auto detection is running, the resulting mask can be saved and reloaded for later use
-                if opt.roi_mask_file == "" and roi_state == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.RUNNING and zed.get_region_of_interest_auto_detection_status() == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.READY:
-                    print("Region Of Interest detection done! Saving into {}".format(roi_name))
-                    zed.get_region_of_interest(roi, sl.Resolution(0,0), sl.MODULE.POSITIONAL_TRACKING)
-                    roi.write(roi_name)
-
-                roi_state = zed.get_region_of_interest_auto_detection_status()
-
-                if not opt.disable_gui:
-                    zed.retrieve_measure(point_cloud, sl.MEASURE.XYZRGBA, sl.MEM.CPU, pc_resolution)
-                    zed.get_position(camera_pose, sl.REFERENCE_FRAME.WORLD)
-                    zed.retrieve_image(image_left, sl.VIEW.LEFT, sl.MEM.CPU, display_resolution)
-                    image_render_left = image_left.get_data()
-                    np.copyto(image_left_ocv,image_render_left)
-                    track_view_generator.generate_view(objects, image_left_ocv,image_scale ,camera_pose, image_track_ocv, objects.is_tracked)
-                    global_image = cv2.hconcat([image_left_ocv,image_track_ocv])
-                    viewery.updateData(point_cloud, objects)
-
-                    gl_viewer_available = viewery.is_available()
-
-                    cv2.imshow(window_name, global_image)
-                    key = cv2.waitKey(10)
-                    if key == ord('q'):
-                        quit_bool = True
-                    if key == ord('i'):
-                        track_view_generator.zoomIn()
-                    if key == ord('o'):
-                        track_view_generator.zoomOut()
-            else : 
-                time.sleep(0.001)
-
-            if is_playback and zed.get_svo_position() == zed.get_svo_number_of_frames() - 1:
-                quit_bool = True
-
-        if not opt.disable_gui:
-            viewery.exit()
-            point_cloud.free()
-            image_left.free()
-        zed.disable_object_detection()
-        viewert.exit()
-        zed.close()
-
-    # ----ここからpositional_tracking.pyの内容
 
 
-    # ----ここまでpositional_tracking.pyの内容
+    while viewer.is_available():
+        viewer.extra_markers = []
+        status = zed.retrieve_custom_objects(objects, detection_parameters_rt)
+
+        if zed.grab(runtime) == sl.ERROR_CODE.SUCCESS and status == sl.ERROR_CODE.SUCCESS:
+            tracking_state = zed.get_position(cam_w_pose,sl.REFERENCE_FRAME.WORLD) #Get the position of the camera in a fixed reference frame (the World Frame)
+            tracking_status = zed.get_positional_tracking_status()
+
+            #Get rotation and translation and displays it
+            if tracking_state == sl.POSITIONAL_TRACKING_STATE.OK:
+                rotation = cam_w_pose.get_rotation_vector()
+                translation = cam_w_pose.get_translation(py_translation)
+                text_rotation = str((round(rotation[0], 2), round(rotation[1], 2), round(rotation[2], 2)))
+                text_translation = str((round(translation.get()[0], 2), round(translation.get()[1], 2), round(translation.get()[2], 2)))
+
+            pose_data = cam_w_pose.pose_data(sl.Transform())
+            # Update rotation, translation and tracking state values in the OpenGL window
+            viewer.updateData(pose_data, text_translation, text_rotation, tracking_status)
+
+            # If the region of interest auto detection is running, the resulting mask can be saved and reloaded for later use
+            if opt.roi_mask_file == "" and roi_state == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.RUNNING and zed.get_region_of_interest_auto_detection_status() == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.READY:
+                print("Region Of Interest detection done! Saving into {}".format(roi_name))
+                zed.get_region_of_interest(roi, sl.Resolution(0,0), sl.MODULE.POSITIONAL_TRACKING)
+                roi.write(roi_name)
+
+            roi_state = zed.get_region_of_interest_auto_detection_status()
+            
+            # 描画対象の物体の相対座標（固定値）
+            positions = [obj.position for obj in objects.object_list]
+
+            for pos in positions:
+                viewer.add_marker(pos)
+
+        else : 
+            time.sleep(0.001)
+    viewer.exit()
+    zed.close()
+
+    
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
