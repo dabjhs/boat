@@ -1,3 +1,5 @@
+# 0806 yoloで2物体検出時に変更
+# 0807 targetの絶対座標を保存しておくコードを追記
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -45,6 +47,7 @@ def parse_args(init, opt):
         print("[Sample] Using default resolution")
 
 def main(opt: argparse.Namespace):
+    quit = False
 
     print("Initializing Camera...")
 
@@ -216,7 +219,7 @@ def main(opt: argparse.Namespace):
 
             roi_state = zed.get_region_of_interest_auto_detection_status()
             
-            # 描画対象の物体の相対座標（zedyoloによる座標）
+            # 描画対象の物体の相対座標（zedyoloによる座標）、opnegl_viewer用のマーカーを追加
             positions = [obj.position for obj in objects.object_list]
 
             for pos in positions:
@@ -231,6 +234,62 @@ def main(opt: argparse.Namespace):
                 label = str(obj.label)
                 tracking_state = str(obj.tracking_state)
 
+                # --- 検出された物体が2個のとき # 偏差eの計算および、目標物体の絶対座標保存
+                # カメラの現在位置を取得
+                cam_tx, cam_ty, cam_tz = translation.get()
+
+                if len(objects.object_list) == 2:
+                    # X座標で左→右の順に並べる（相対座標のxを使用）
+                    objs_sorted = sorted(objects.object_list, key=lambda obj: obj.position[0])
+
+                    target1_rel = objs_sorted[0].position  # 相対座標
+                    target2_rel = objs_sorted[1].position
+
+                    # 絶対座標（カメラの現在位置 + 相対位置）
+                    target1_abs = (
+                        cam_tx + target1_rel[0],
+                        cam_ty + target1_rel[1],
+                        cam_tz + target1_rel[2]
+                    )
+                    target2_abs = (
+                        cam_tx + target2_rel[0],
+                        cam_ty + target2_rel[1],
+                        cam_tz + target2_rel[2]
+                    )
+
+                    # ユークリッド距離
+                    dist1 = (target1_abs[0]**2 + target1_abs[1]**2 + target1_abs[2]**2)**0.5
+                    dist2 = (target2_abs[0]**2 + target2_abs[1]**2 + target2_abs[2]**2)**0.5
+                    e = dist1 - dist2
+
+                    print(f"[DETECTED] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+
+                    # 絶対座標を保存しておく（次のループ用）
+                    prev_target1_abs = target1_abs
+                    prev_target2_abs = target2_abs
+
+                else:
+                    # 過去の絶対座標がある場合、現在のカメラ座標との差分で距離を再計算
+                    if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
+                        vec1 = (
+                            prev_target1_abs[0] - cam_tx,
+                            prev_target1_abs[1] - cam_ty,
+                            prev_target1_abs[2] - cam_tz
+                        )
+                        vec2 = (
+                            prev_target2_abs[0] - cam_tx,
+                            prev_target2_abs[1] - cam_ty,
+                            prev_target2_abs[2] - cam_tz
+                        )
+                        dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
+                        dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
+                        e = dist1 - dist2
+
+                        print(f"[NO DETECT] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+                # 検出された物体が2個のとき --- # 偏差eの計算および、目標物体の絶対座標保存
+
+
+                # 物体のバウンディングボックスを取得、yolo描画用
                 bbox = obj.bounding_box_2d
                 if bbox is not None and len(bbox) >= 4:
                     pt1 = (int(bbox[0][0]), int(bbox[0][1]))
@@ -250,13 +309,20 @@ def main(opt: argparse.Namespace):
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
 
-            # ✅ 表示するウィンドウ追加
+            # 表示するウィンドウ追加
             cv2.imshow("YOLO Detection", image_ocv)
-            cv2.waitKey(1)
+            key = cv2.waitKey(10)
+            if key == ord('q'):
+                quit = True
+                break
             # ----物体検出の描画
 
         else : 
             time.sleep(0.001)
+        
+        if quit==True:
+            break
+
     viewer.exit()
     zed.close()
 
@@ -279,3 +345,5 @@ if __name__ == "__main__":
         print("Specify only input_svo_file or ip_address, or none to use wired camera, not both. Exit program")
         exit()
     main(opt)
+
+# 一旦保管、スラスター制御用のコードは後ほど。これはサーボモーター無しの時の比較用に改造予定
