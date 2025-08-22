@@ -1,5 +1,7 @@
 # 0806 yoloで2物体検出時に変更
 # 0807 targetの絶対座標を保存しておくコードを追記
+# サーボモーター実装完了
+# スラスターのpid制御を開始
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -9,6 +11,55 @@ import cv2
 import numpy as np
 import cv_viewer.tracking_viewer as cv_viewer
 import serial
+import csv
+from datetime import datetime
+import math
+import socket
+
+#-----スラスター制御用pidクラス-----
+# pid ver1
+class PIDController:
+    def __init__(self, Kp, Ki, Kd):
+        self.Kp = Kp
+        self.Ki = Ki
+        self.Kd = Kd
+        self.integral = 0
+        self.prev_error = 0
+
+    def update(self, error, dt):
+        self.integral += error * dt
+        derivative = (error - self.prev_error) / dt if dt > 0 else 0
+        self.prev_error = error
+        return self.Kp * error + self.Ki * self.integral + self.Kd * derivative
+
+
+# 推力
+def compute_thrust(d_err, speed, dt, pid, prev_d_err,
+                   slowdown_range=1.0, brake_force=-20, max_output=40):
+    thrust = pid.update(d_err, dt)
+
+    if abs(d_err) < slowdown_range:
+        thrust *= max(0.1, 1.0 - abs(d_err) / slowdown_range)
+
+    if prev_d_err * d_err < 0:
+        thrust = brake_force
+
+    thrust = max(min(thrust, max_output), -max_output)
+    return thrust
+
+def send_udp(thrust, ip='192.168.0.200', port=8888):
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
+    try:
+        message = f"$CO1,{int(thrust)},{int(thrust)},0,0,*"
+        udp_socket.sendto(message.encode('utf-8'), (ip, port))
+        print(f"Message '{message}' sent to {ip}:{port}")
+        print("message")
+    except Exception as e:
+        print(f"Error sending message: {e}")
+    finally:
+        udp_socket.close()
+#-----ここまで-----
 
 # ===== サーボ制御設定 =====
 SERIAL_PORT = '/dev/serial/by-id/usb-Arduino__www.arduino.cc__0043_8523533303535131C2B1-if00'
@@ -22,7 +73,7 @@ SERVO_CENTER_ANGLE = 90
 SERVO_LIMIT_MIN = 0
 SERVO_LIMIT_MAX = 180
 
-# ===== PIDゲイン設定 =====
+# ===== PIDゲイン設定 ===== サーボモーター用
 KP = 0.005   # 比例ゲイン
 KI = 0.005 # 積分ゲイン
 KD = 0.00008   # 微分ゲイン
@@ -210,14 +261,31 @@ def main(opt: argparse.Namespace):
     print("PC resolution:", pc_resolution.width, pc_resolution.height)
 
     
+    #----サーボモーター関連
     # サーボ初期位置
     current_angle = SERVO_CENTER_ANGLE
     ser.write(f"{current_angle}\n".encode())
-
     # PID用変数
     prev_error = 0
     integral = 0
     prev_time = time.time()
+    #----ここまでサーボモーター関連
+
+
+    # スラスターのPID関連----
+    pid = PIDController(Kp=20, Ki=0.0, Kd=10)
+    prev_d_err = 0.0
+    last_time = time.time()
+    e_dist = 5 # 偏差eを一旦この数値で初期化、検出したら数値は更新される
+    #-----
+
+    # ログファイルの初期化-----
+    now_str = datetime.now().strftime("%Y-%m-%d_%H%M")
+    log_filename = f"thrust_log_{now_str}.csv"
+    log_file = open(log_filename, mode='w', newline='')
+    csv_writer = csv.writer(log_file)
+    csv_writer.writerow(["timestamp", "distance_dist[m]", "velocity[m/s]", "thrust"])
+    # ここまでスラスターのPID関連----
 
 
     while viewer.is_available():
@@ -311,7 +379,7 @@ def main(opt: argparse.Namespace):
                         )
                         dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
                         dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
-                        e = dist1 - dist2
+                        e_dist = dist1 - dist2
 
                         # print(f"[NO DETECT] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
                 # 検出された物体が2個のとき --- # 偏差eの計算および、目標物体の絶対座標保存
@@ -351,7 +419,7 @@ def main(opt: argparse.Namespace):
                         if len(center_x_list) > 0:
                             center_x = int(sum(center_x_list) / len(center_x_list))
 
-                    # --- PID制御 ---
+                    # =====--- サーボモーターPID制御 ---======
                     error = FRAME_CENTER_X - center_x
                     current_time = time.time()
                     dt = current_time - prev_time if prev_time is not None else 0.01
@@ -379,6 +447,38 @@ def main(opt: argparse.Namespace):
 
                     prev_error = error
                     prev_time = current_time
+                    # =====--- サーボモーターPID制御 ---======
+
+                    # =====--- スラスターPID制御 ---====== sequence1、第一段階
+                    # 線形速度用のやつ
+                    twist = cam_w_pose.twist
+                    linear_vel = twist[:3]
+                    angular_vel = twist[3:]
+                    print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
+                    velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
+                    # print(f"3方向合成速度: {velocity:.2f} [m/s]")
+                    #print(f"----------------------------------------------------")
+
+
+                    # 時間差を計算する、pid用
+                    dt = current_time - prev_time
+                    prev_time = current_time
+
+                    # PID制御で推力を算出
+                    thrust = compute_thrust(e_dist, velocity, dt, pid, prev_d_err,
+                                            slowdown_range=1.0, brake_force=-20, max_output=40)
+
+                    prev_d_err = e_dist
+
+                    # 推力の結果表示（本来はここでUDP送信など）
+                    print(f"推力（スラスター出力）: {thrust:.2f}")
+                    
+                    # UDPで推力を送信
+                    send_udp(thrust)
+
+                    # csvログに記録
+                    csv_writer.writerow([datetime.now().isoformat(),round(e_dist, 4),round(velocity, 4),round(thrust, 2)])
+                    # =====--- スラスターPID制御 ---======
 
 
 
