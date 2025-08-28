@@ -1,7 +1,7 @@
 # 0806 yoloで2物体検出時に変更
 # 0807 targetの絶対座標を保存しておくコードを追記
 # サーボモーター実装完了
-# スラスターのpid制御を開始
+# スラスターのpid制御を開始、これはslamとサーボモーターの動作検証用のためsend_udp関数内の送信コードはコメントアウトしている
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -52,7 +52,7 @@ def send_udp(thrust, ip='192.168.0.200', port=8888):
     udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
     try:
         message = f"$CO1,{int(thrust)},{int(thrust)},0,0,*"
-        udp_socket.sendto(message.encode('utf-8'), (ip, port))
+        # udp_socket.sendto(message.encode('utf-8'), (ip, port)) # 送信しないことにした。動作検証用のため
         print(f"Message '{message}' sent to {ip}:{port}")
         print("message")
     except Exception as e:
@@ -454,7 +454,7 @@ def main(opt: argparse.Namespace):
                     twist = cam_w_pose.twist
                     linear_vel = twist[:3]
                     angular_vel = twist[3:]
-                    print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
+                    # print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
                     velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
                     # print(f"3方向合成速度: {velocity:.2f} [m/s]")
                     #print(f"----------------------------------------------------")
