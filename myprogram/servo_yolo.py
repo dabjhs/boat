@@ -1,7 +1,8 @@
 # 0806 yoloで2物体検出時に変更
 # 0807 targetの絶対座標を保存しておくコードを追記
 # サーボモーター実装完了
-# スラスターのpid制御を開始、これはslamとサーボモーターの動作検証用のためsend_udp関数内の送信コードはコメントアウトしている
+# スラスターのpid制御を削除、ログ機能はslamの６自由度に変更
+# 0828 ヘッドレスモード追加
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -15,51 +16,7 @@ import csv
 from datetime import datetime
 import math
 import socket
-
-#-----スラスター制御用pidクラス-----
-# pid ver1
-class PIDController:
-    def __init__(self, Kp, Ki, Kd):
-        self.Kp = Kp
-        self.Ki = Ki
-        self.Kd = Kd
-        self.integral = 0
-        self.prev_error = 0
-
-    def update(self, error, dt):
-        self.integral += error * dt
-        derivative = (error - self.prev_error) / dt if dt > 0 else 0
-        self.prev_error = error
-        return self.Kp * error + self.Ki * self.integral + self.Kd * derivative
-
-
-# 推力
-def compute_thrust(d_err, speed, dt, pid, prev_d_err,
-                   slowdown_range=1.0, brake_force=-20, max_output=40):
-    thrust = pid.update(d_err, dt)
-
-    if abs(d_err) < slowdown_range:
-        thrust *= max(0.1, 1.0 - abs(d_err) / slowdown_range)
-
-    if prev_d_err * d_err < 0:
-        thrust = brake_force
-
-    thrust = max(min(thrust, max_output), -max_output)
-    return thrust
-
-def send_udp(thrust, ip='192.168.0.200', port=8888):
-    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
-    try:
-        message = f"$CO1,{int(thrust)},{int(thrust)},0,0,*"
-        # udp_socket.sendto(message.encode('utf-8'), (ip, port)) # 送信しないことにした。動作検証用のため
-        print(f"Message '{message}' sent to {ip}:{port}")
-        print("message")
-    except Exception as e:
-        print(f"Error sending message: {e}")
-    finally:
-        udp_socket.close()
-#-----ここまで-----
+import os
 
 # ===== サーボ制御設定 =====
 SERIAL_PORT = '/dev/serial/by-id/usb-Arduino__www.arduino.cc__0043_8523533303535131C2B1-if00'
@@ -77,6 +34,15 @@ SERVO_LIMIT_MAX = 180
 KP = 0.005   # 比例ゲイン
 KI = 0.005 # 積分ゲイン
 KD = 0.00008   # 微分ゲイン
+
+# =====---CSVログ、slam用---=====
+log_dir = "./logs"
+os.makedirs(log_dir, exist_ok=True)
+csv_path = os.path.join(log_dir, f"slam_log_{int(time.time())}.csv")
+csv_file = open(csv_path, "w", newline="")
+csv_writer = csv.writer(csv_file)
+csv_writer.writerow(["timestamp", "x", "y", "z", "roll", "pitch", "yaw"])
+# =====---CSVログ、slam用---=====
 
 def parse_args(init, opt):
     if len(opt.input_svo_file) > 0 and opt.input_svo_file.endswith(".svo"):
@@ -238,8 +204,11 @@ def main(opt: argparse.Namespace):
 
     camera_info = zed.get_camera_information()
     # Create OpenGL viewer
-    viewer = gl.GLViewer()
-    viewer.init(camera_info.camera_model)
+    viewer = None # guiの有効無効 下3行
+    if not opt.disable_gui:
+        viewer = gl.GLViewer()
+        viewer.init(camera_info.camera_model)
+
     py_translation = sl.Translation()
     pose_data = sl.Transform()
 
@@ -271,138 +240,142 @@ def main(opt: argparse.Namespace):
     prev_time = time.time()
     #----ここまでサーボモーター関連
 
+    try: 
+        while True:
+            if not opt.disable_gui:
+                if not viewer.is_available():
+                    break
+                viewer.extra_markers = [] # guiの有効無効
+            status = zed.retrieve_custom_objects(objects, detection_parameters_rt)
 
-    # スラスターのPID関連----
-    pid = PIDController(Kp=20, Ki=0.0, Kd=10)
-    prev_d_err = 0.0
-    last_time = time.time()
-    e_dist = 5 # 偏差eを一旦この数値で初期化、検出したら数値は更新される
-    #-----
+            if zed.grab(runtime) == sl.ERROR_CODE.SUCCESS and status == sl.ERROR_CODE.SUCCESS:
+                tracking_state = zed.get_position(cam_w_pose,sl.REFERENCE_FRAME.WORLD) #Get the position of the camera in a fixed reference frame (the World Frame)
+                tracking_status = zed.get_positional_tracking_status()
 
-    # ログファイルの初期化-----
-    now_str = datetime.now().strftime("%Y-%m-%d_%H%M")
-    log_filename = f"thrust_log_{now_str}.csv"
-    log_file = open(log_filename, mode='w', newline='')
-    csv_writer = csv.writer(log_file)
-    csv_writer.writerow(["timestamp", "distance_dist[m]", "velocity[m/s]", "thrust"])
-    # ここまでスラスターのPID関連----
-
-
-    while viewer.is_available():
-        viewer.extra_markers = []
-        status = zed.retrieve_custom_objects(objects, detection_parameters_rt)
-
-        if zed.grab(runtime) == sl.ERROR_CODE.SUCCESS and status == sl.ERROR_CODE.SUCCESS:
-            tracking_state = zed.get_position(cam_w_pose,sl.REFERENCE_FRAME.WORLD) #Get the position of the camera in a fixed reference frame (the World Frame)
-            tracking_status = zed.get_positional_tracking_status()
-
-            #Get rotation and translation and displays it
-            if tracking_state == sl.POSITIONAL_TRACKING_STATE.OK:
+                #Get rotation and translation and displays it
                 rotation = cam_w_pose.get_rotation_vector()
                 translation = cam_w_pose.get_translation(py_translation)
-                text_rotation = str((round(rotation[0], 2), round(rotation[1], 2), round(rotation[2], 2)))
-                text_translation = str((round(translation.get()[0], 2), round(translation.get()[1], 2), round(translation.get()[2], 2)))
+                if tracking_state == sl.POSITIONAL_TRACKING_STATE.OK:
+                    text_rotation = str((round(rotation[0], 2), round(rotation[1], 2), round(rotation[2], 2)))
+                    text_translation = str((round(translation.get()[0], 2), round(translation.get()[1], 2), round(translation.get()[2], 2)))
 
-            pose_data = cam_w_pose.pose_data(sl.Transform())
-            # Update rotation, translation and tracking state values in the OpenGL window
-            viewer.updateData(pose_data, text_translation, text_rotation, tracking_status)
+                pose_data = cam_w_pose.pose_data(sl.Transform())
+                # Update rotation, translation and tracking state values in the OpenGL window
+                if not opt.disable_gui: # guiの有効無効
+                    viewer.updateData(pose_data, text_translation, text_rotation, tracking_status)
 
-            # If the region of interest auto detection is running, the resulting mask can be saved and reloaded for later use
-            if opt.roi_mask_file == "" and roi_state == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.RUNNING and zed.get_region_of_interest_auto_detection_status() == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.READY:
-                print("Region Of Interest detection done! Saving into {}".format(roi_name))
-                zed.get_region_of_interest(roi, sl.Resolution(0,0), sl.MODULE.POSITIONAL_TRACKING)
-                roi.write(roi_name)
+                # If the region of interest auto detection is running, the resulting mask can be saved and reloaded for later use
+                if opt.roi_mask_file == "" and roi_state == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.RUNNING and zed.get_region_of_interest_auto_detection_status() == sl.REGION_OF_INTEREST_AUTO_DETECTION_STATE.READY:
+                    print("Region Of Interest detection done! Saving into {}".format(roi_name))
+                    zed.get_region_of_interest(roi, sl.Resolution(0,0), sl.MODULE.POSITIONAL_TRACKING)
+                    roi.write(roi_name)
 
-            roi_state = zed.get_region_of_interest_auto_detection_status()
+                roi_state = zed.get_region_of_interest_auto_detection_status()
+                
+                if not opt.disable_gui: # guiの有効無効
+                    # 描画対象の物体の相対座標（zedyoloによる座標）、opnegl_viewer用のマーカーを追加
+                    positions = [obj.position for obj in objects.object_list]
+                    for pos in positions:
+                        viewer.add_marker(pos)
+
+                # =====---slamログ出力用---=====
+                rotation = cam_w_pose.get_euler_angles()
+                # ログ出力
+                csv_writer.writerow([
+                    translation.get()[0],  # x
+                    translation.get()[1],  # y
+                    translation.get()[2],  # z
+                    rotation[0],           # roll
+                    rotation[1],           # pitch
+                    rotation[2]            # yaw
+                ])
+                # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}")
+                # =====---slamログ出力用---=====
             
-            # 描画対象の物体の相対座標（zedyoloによる座標）、opnegl_viewer用のマーカーを追加
-            positions = [obj.position for obj in objects.object_list]
 
-            for pos in positions:
-                viewer.add_marker(pos)
-            
-            # 物体検出の描画---
-            zed.retrieve_image(image_left, sl.VIEW.LEFT, sl.MEM.CPU)
-            image_ocv = image_left.get_data()
-            image_ocv = cv2.cvtColor(image_ocv, cv2.COLOR_RGBA2RGB) 
+                # 物体検出の描画---
+                zed.retrieve_image(image_left, sl.VIEW.LEFT, sl.MEM.CPU)
+                image_ocv = image_left.get_data()
+                image_ocv = cv2.cvtColor(image_ocv, cv2.COLOR_RGBA2RGB) 
 
-            for obj in objects.object_list:
-                label = str(obj.label)
-                tracking_state = str(obj.tracking_state)
+                for obj in objects.object_list:
+                    label = str(obj.label)
+                    tracking_state = str(obj.tracking_state)
 
-                # --- 検出された物体が2個のとき # 偏差eの計算および、目標物体の絶対座標保存
-                # カメラの現在位置を取得
-                cam_tx, cam_ty, cam_tz = translation.get()
+                    # --- 検出された物体が2個のとき # 偏差eの計算および、目標物体の絶対座標保存
+                    # カメラの現在位置を取得
+                    cam_tx, cam_ty, cam_tz = translation.get()
 
-                if len(objects.object_list) == 2:
-                    # X座標で左→右の順に並べる（相対座標のxを使用）
-                    objs_sorted = sorted(objects.object_list, key=lambda obj: obj.position[0])
+                    if len(objects.object_list) == 2:
+                        # X座標で左→右の順に並べる（相対座標のxを使用）
+                        objs_sorted = sorted(objects.object_list, key=lambda obj: obj.position[0])
 
-                    target1_rel = objs_sorted[0].position  # 相対座標
-                    target2_rel = objs_sorted[1].position
+                        target1_rel = objs_sorted[0].position  # 相対座標
+                        target2_rel = objs_sorted[1].position
 
-                    # 絶対座標（カメラの現在位置 + 相対位置）
-                    target1_abs = (
-                        cam_tx + target1_rel[0],
-                        cam_ty + target1_rel[1],
-                        cam_tz + target1_rel[2]
-                    )
-                    target2_abs = (
-                        cam_tx + target2_rel[0],
-                        cam_ty + target2_rel[1],
-                        cam_tz + target2_rel[2]
-                    )
-
-                    # ユークリッド距離
-                    dist1 = (target1_abs[0]**2 + target1_abs[1]**2 + target1_abs[2]**2)**0.5
-                    dist2 = (target2_abs[0]**2 + target2_abs[1]**2 + target2_abs[2]**2)**0.5
-                    e = dist1 - dist2
-
-                    # print(f"[DETECTED] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
-
-                    # 絶対座標を保存しておく（次のループ用）
-                    prev_target1_abs = target1_abs
-                    prev_target2_abs = target2_abs
-
-                else:
-                    # 過去の絶対座標がある場合、現在のカメラ座標との差分で距離を再計算
-                    if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
-                        vec1 = (
-                            prev_target1_abs[0] - cam_tx,
-                            prev_target1_abs[1] - cam_ty,
-                            prev_target1_abs[2] - cam_tz
+                        # 絶対座標（カメラの現在位置 + 相対位置）
+                        target1_abs = (
+                            cam_tx + target1_rel[0],
+                            cam_ty + target1_rel[1],
+                            cam_tz + target1_rel[2]
                         )
-                        vec2 = (
-                            prev_target2_abs[0] - cam_tx,
-                            prev_target2_abs[1] - cam_ty,
-                            prev_target2_abs[2] - cam_tz
+                        target2_abs = (
+                            cam_tx + target2_rel[0],
+                            cam_ty + target2_rel[1],
+                            cam_tz + target2_rel[2]
                         )
-                        dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
-                        dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
-                        e_dist = dist1 - dist2
 
-                        # print(f"[NO DETECT] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
-                # 検出された物体が2個のとき --- # 偏差eの計算および、目標物体の絶対座標保存
+                        # ユークリッド距離
+                        dist1 = (target1_abs[0]**2 + target1_abs[1]**2 + target1_abs[2]**2)**0.5
+                        dist2 = (target2_abs[0]**2 + target2_abs[1]**2 + target2_abs[2]**2)**0.5
+                        e = dist1 - dist2
+
+                        # print(f"[DETECTED] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+
+                        # 絶対座標を保存しておく（次のループ用）
+                        prev_target1_abs = target1_abs
+                        prev_target2_abs = target2_abs
+
+                    else:
+                        # 過去の絶対座標がある場合、現在のカメラ座標との差分で距離を再計算
+                        if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
+                            vec1 = (
+                                prev_target1_abs[0] - cam_tx,
+                                prev_target1_abs[1] - cam_ty,
+                                prev_target1_abs[2] - cam_tz
+                            )
+                            vec2 = (
+                                prev_target2_abs[0] - cam_tx,
+                                prev_target2_abs[1] - cam_ty,
+                                prev_target2_abs[2] - cam_tz
+                            )
+                            dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
+                            dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
+                            e_dist = dist1 - dist2
+
+                            # print(f"[NO DETECT] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+                    # 検出された物体が2個のとき --- # 偏差eの計算および、目標物体の絶対座標保存
 
 
-                # 物体のバウンディングボックスを取得、yolo描画用
-                bbox = obj.bounding_box_2d
-                if bbox is not None and len(bbox) >= 4:
-                    pt1 = (int(bbox[0][0]), int(bbox[0][1]))
-                    pt2 = (int(bbox[2][0]), int(bbox[2][1]))
+                    # 物体のバウンディングボックスを取得、yolo描画用
+                    bbox = obj.bounding_box_2d
+                    if not opt.disable_gui: # guiの有効無効
+                        if bbox is not None and len(bbox) >= 4:
+                            pt1 = (int(bbox[0][0]), int(bbox[0][1]))
+                            pt2 = (int(bbox[2][0]), int(bbox[2][1]))
 
-                    color = (0, 255, 0) if obj.tracking_state == sl.OBJECT_TRACKING_STATE.OK else (0, 0, 255)
-                    cv2.rectangle(image_ocv, pt1, pt2, color, 2)
-                    # 距離を計算
-                    x, y, z = obj.position
-                    distance = (x**2 + y**2 + z**2)**0.5  # ユークリッド距離
+                            color = (0, 255, 0) if obj.tracking_state == sl.OBJECT_TRACKING_STATE.OK else (0, 0, 255)
+                            cv2.rectangle(image_ocv, pt1, pt2, color, 2)
+                            # 距離を計算
+                            x, y, z = obj.position
+                            distance = (x**2 + y**2 + z**2)**0.5  # ユークリッド距離
 
-                    # 表示テキストを作成
-                    info_text = f"{label} {tracking_state} {distance:.2f}m"
+                            # 表示テキストを作成
+                            info_text = f"{label} {tracking_state} {distance:.2f}m"
 
-                    # 描画
-                    cv2.putText(image_ocv, info_text, (pt1[0], pt1[1] - 10),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+                            # 描画
+                            cv2.putText(image_ocv, info_text, (pt1[0], pt1[1] - 10),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
                     if len(objects.object_list) > 0:  # 検出物体が1つ以上ある場合
                         center_x_list = []
@@ -449,7 +422,6 @@ def main(opt: argparse.Namespace):
                     prev_time = current_time
                     # =====--- サーボモーターPID制御 ---======
 
-                    # =====--- スラスターPID制御 ---====== sequence1、第一段階
                     # 線形速度用のやつ
                     twist = cam_w_pose.twist
                     linear_vel = twist[:3]
@@ -460,46 +432,31 @@ def main(opt: argparse.Namespace):
                     #print(f"----------------------------------------------------")
 
 
-                    # 時間差を計算する、pid用
-                    dt = current_time - prev_time
-                    prev_time = current_time
+                # 表示するウィンドウ追加
+                if not opt.disable_gui:
+                    cv2.imshow("YOLO Detection", image_ocv)
+                    key = cv2.waitKey(10)
+                    if key == ord('q'):
+                        quit = True
+                        break
+                # ----物体検出の描画
 
-                    # PID制御で推力を算出
-                    thrust = compute_thrust(e_dist, velocity, dt, pid, prev_d_err,
-                                            slowdown_range=1.0, brake_force=-20, max_output=40)
-
-                    prev_d_err = e_dist
-
-                    # 推力の結果表示（本来はここでUDP送信など）
-                    print(f"推力（スラスター出力）: {thrust:.2f}")
-                    
-                    # UDPで推力を送信
-                    send_udp(thrust)
-
-                    # csvログに記録
-                    csv_writer.writerow([datetime.now().isoformat(),round(e_dist, 4),round(velocity, 4),round(thrust, 2)])
-                    # =====--- スラスターPID制御 ---======
-
-
-
-            # 表示するウィンドウ追加
-            cv2.imshow("YOLO Detection", image_ocv)
-            key = cv2.waitKey(10)
-            if key == ord('q'):
-                quit = True
+            else : 
+                time.sleep(0.001)
+            
+            if quit==True:
                 break
-            # ----物体検出の描画
+        if not opt.disable_gui and viewer is not None:
+            viewer.exit()
+            zed.close()
+            csv_file.close()
+            print("csv,zed,slamの終了")
 
-        else : 
-            time.sleep(0.001)
-        
-        if quit==True:
-            break
-
-    viewer.exit()
-    zed.close()
-
-    
+    except KeyboardInterrupt: # Ctrl+Cで終了
+        print("\n[INFO] Ctrl+C detected. Stopping safely...")
+    finally:
+        zed.close()
+        csv_file.close()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -518,123 +475,3 @@ if __name__ == "__main__":
         print("Specify only input_svo_file or ip_address, or none to use wired camera, not both. Exit program")
         exit()
     main(opt)
-
-# 一旦保管、スラスター制御用のコードは後ほど。これはサーボモーター無しの時の比較用に改造予定
-
-
-'''def main():
-    # ----- ZED初期化 -----
-    zed = sl.Camera()
-    init_params = sl.InitParameters()
-    init_params.camera_resolution = sl.RESOLUTION.HD720
-    init_params.depth_mode = sl.DEPTH_MODE.PERFORMANCE
-    init_params.coordinate_units = sl.UNIT.METER
-
-    # ZEDカメラオープン
-    if zed.open(init_params) != sl.ERROR_CODE.SUCCESS:
-        print("ZEDを開けませんでした")
-        exit(1)
-
-    # ----- Positional Trackingを有効化 -----
-    positional_tracking_parameters = sl.PositionalTrackingParameters()
-    err = zed.enable_positional_tracking(positional_tracking_parameters)
-    if err != sl.ERROR_CODE.SUCCESS:
-        print("Positional Trackingを有効化できません")
-        exit(1)
-
-    # ----- オブジェクト検出設定 -----
-    obj_param = sl.ObjectDetectionParameters()
-    obj_param.detection_model = sl.OBJECT_DETECTION_MODEL.CUSTOM_YOLOLIKE_BOX_OBJECTS
-    obj_param.custom_onnx_file = "cone.onnx"
-    obj_param.enable_tracking = True
-    obj_param.enable_segmentation = False
-
-    err = zed.enable_object_detection(obj_param)
-    if err != sl.ERROR_CODE.SUCCESS:
-        print("オブジェクト検出を有効化できません")
-        exit(1)
-
-    obj_runtime_param = sl.ObjectDetectionRuntimeParameters()
-    obj_runtime_param.detection_confidence_threshold = 80
-
-    objects = sl.Objects()
-    runtime = sl.RuntimeParameters()
-
-    # サーボ初期位置
-    current_angle = SERVO_CENTER_ANGLE
-    ser.write(f"{current_angle}\n".encode())
-
-    # PID用変数
-    prev_error = 0
-    integral = 0
-    prev_time = time.time()
-
-    while True:
-        if zed.grab(runtime) == sl.ERROR_CODE.SUCCESS:
-            image = sl.Mat()
-            zed.retrieve_image(image, sl.VIEW.LEFT)
-            frame = image.get_data()
-
-            # オブジェクト検出
-            zed.retrieve_objects(objects, obj_runtime_param)
-            obj_list = objects.object_list
-
-            if len(obj_list) > 0:
-                obj = obj_list[0]
-                bbox = obj.bounding_box_2d
-
-                if bbox is not None and len(bbox) >= 4:
-                    center_x = int((bbox[0][0] + bbox[2][0]) / 2)
-
-                    # --- PID制御 ---
-                    error = FRAME_CENTER_X - center_x
-                    current_time = time.time()
-                    dt = current_time - prev_time if prev_time is not None else 0.01
-
-                    # 誤差が小さいときは積分を止める
-                    if abs(error) > 5:  
-                        integral += error * dt
-                    else:
-                        integral = 0  # 誤差小ならリセット
-
-                    # 積分項に上限設定（アンチワインドアップ）
-                    integral = max(-500, min(500, integral))
-
-                    # PID計算
-                    derivative = (error - prev_error) / dt if dt > 0 else 0
-                    control = KP * error + KI * integral + KD * derivative
-
-                    # サーボ角度更新
-                    current_angle += control
-                    current_angle = max(SERVO_LIMIT_MIN, min(SERVO_LIMIT_MAX, int(current_angle)))
-
-                    # Arduinoへ送信
-                    current_angle = max(0, min(180, current_angle))
-                    ser.write(f"{current_angle}\n".encode())
-
-                    prev_error = error
-                    prev_time = current_time
-
-                    # バウンディングボックス描画
-                    pt1 = (int(bbox[0][0]), int(bbox[0][1]))
-                    pt2 = (int(bbox[2][0]), int(bbox[2][1]))
-                    color = (0, 255, 0) if obj.tracking_state == sl.OBJECT_TRACKING_STATE.OK else (0, 0, 255)
-                    cv2.rectangle(frame, pt1, pt2, color, 2)
-
-                    x, y, z = obj.position
-                    distance = (x**2 + y**2 + z**2)**0.5
-                    label = obj.label
-                    tracking_state = obj.tracking_state
-                    info_text = f"{label} {tracking_state} {distance:.2f}m"
-                    cv2.putText(frame, info_text, (pt1[0], pt1[1] - 10),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-
-            cv2.imshow("YOLO+ZED Tracking", frame)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
-
-    # 終了処理
-    zed.disable_object_detection()
-    zed.disable_positional_tracking()
-    zed.close()
-    ser.close()'''
