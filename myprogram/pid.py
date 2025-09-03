@@ -4,6 +4,7 @@
 # スラスターのpid制御を削除、ログ機能はslamの６自由度に変更
 # 0828 ヘッドレスモード追加
 # 0901 船の制御を削除、追従制御用の直線を作成、描画をできるようにした(ただし改良予定)
+# 0902 追従制御用のライン描画を修正、yoloの位置座標補完機能を利用する形に変更
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -53,49 +54,42 @@ class LineVisualizer:
         self.extra_lines = []
 
     def get_camera_position(self):
+        """カメラのワールド座標を取得"""
         cam_pose = sl.Pose()
         state = self.zed.get_position(cam_pose, sl.REFERENCE_FRAME.WORLD)
         if state == sl.POSITIONAL_TRACKING_STATE.OK:
             return np.array(cam_pose.get_translation(sl.Translation()).get())
         return None
 
-    def draw_line_between_objects(self, objects):
-        # 物体が2つあるときだけ描画
-        if len(objects.object_list) < 2:
-            return
-
-        # 物体の座標取得（camera frame）
-        p1 = np.array(objects.object_list[0].position)
-        p2 = np.array(objects.object_list[1].position)
-
-        # 中点計算（camera frame -> world へは既に main で translation を使っているなら変換不要、
-        # ここでは get_camera_position() を使う前提で camera/world 一貫で扱ってください）
-        midpoint = (p1 + p2) / 2
-
-        # カメラ位置取得 (world)
+    def draw_line_between_objects(self, prev_target1_abs, prev_target2_abs):
+        """
+        2つの物体の絶対座標を使って、カメラ位置から中点まで線を描画
+        ※prev_target1_abs, prev_target2_abs は main 側で保持している絶対座標
+        """
+        # カメラのワールド座標を取得
         camera_pos = self.get_camera_position()
         if camera_pos is None:
             return
 
-        # サンプリング点数（増やすと線に見える）
-        NUM_SAMPLES = 20
+        # 2つの物体の中点（ワールド座標系）
+        midpoint = (np.array(prev_target1_abs) + np.array(prev_target2_abs)) / 2.0
 
-        # camera_pos と midpoint は同じ座標系（world）であることを想定
-        # 線分を NUM_SAMPLES 分割して点を viewer に追加
+        # 線を20分割してサンプリング
+        NUM_SAMPLES = 20
+        line_points = []
         for t in np.linspace(0.0, 1.0, NUM_SAMPLES):
             px = float(camera_pos[0] + t * (midpoint[0] - camera_pos[0]))
             py = float(camera_pos[1] + t * (midpoint[1] - camera_pos[1]))
             pz = float(camera_pos[2] + t * (midpoint[2] - camera_pos[2]))
-            # viewer.add_marker は tracking_viewer.py に追加済みなのでこれを利用
-            try:
-                self.viewer.add_marker((px, py, pz))
-            except Exception:
-                # 万が一 add_marker が使えない実装なら extra_markers にappend
-                try:
-                    self.viewer.extra_markers.append((px, py, pz))
-                except Exception:
-                    pass
+            line_points.append((px, py, pz))
 
+        # viewer に点列を追加して描画
+        try:
+            for p in line_points:
+                self.viewer.add_marker(p)
+        except AttributeError:
+            # add_marker未対応なら直接extra_markersに格納
+            self.viewer.extra_markers.extend(line_points)
 
 # =====---追従制御用のラインに関してここまで---=====
 
@@ -296,7 +290,7 @@ def main(opt: argparse.Namespace):
     #----ここまでサーボモーター関連
 
     # ライン描画、上にclassで本体あり
-    visualizer = LineVisualizer(zed, viewer)   
+    line_visualizer = LineVisualizer(zed, viewer)   
 
     try: 
         while True:
@@ -335,9 +329,6 @@ def main(opt: argparse.Namespace):
                     positions = [obj.position for obj in objects.object_list]
                     for pos in positions:
                         viewer.add_marker(pos)
-                    # 追従制御用のライン描画
-                    visualizer.draw_line_between_objects(objects)
-                    # viewer.update_view(objects)
 
                 # =====---slamログ出力用---=====
                 rotation = cam_w_pose.get_euler_angles()
@@ -413,6 +404,8 @@ def main(opt: argparse.Namespace):
                             dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
                             dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
                             e_dist = dist1 - dist2
+
+                            line_visualizer.draw_line_between_objects(prev_target1_abs, prev_target2_abs)
 
                             # print(f"[NO DETECT] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
                     # 検出された物体が2個のとき --- # 偏差eの計算および、目標物体の絶対座標保存
