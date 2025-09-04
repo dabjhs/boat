@@ -20,6 +20,7 @@ from datetime import datetime
 import math
 import socket
 import os
+from datetime import datetime
 
 # ===== サーボ制御設定 =====
 SERIAL_PORT = '/dev/serial/by-id/usb-Arduino__www.arduino.cc__0043_8523533303535131C2B1-if00'
@@ -41,7 +42,8 @@ KD = 0.00008   # 微分ゲイン
 # =====---CSVログ、slam用---=====
 log_dir = "./logs"
 os.makedirs(log_dir, exist_ok=True)
-csv_path = os.path.join(log_dir, f"slam_log_{int(time.time())}.csv")
+time_date = datetime.now().strftime("%Y%m%d_%H%M%S") # yyyymmdd_hhmmssでファイル名に使用
+csv_path = os.path.join(log_dir, f"slam_log_{time_date}.csv")
 csv_file = open(csv_path, "w", newline="")
 csv_writer = csv.writer(csv_file)
 csv_writer.writerow(["timestamp", "x", "y", "z", "roll", "pitch", "yaw"])
@@ -54,6 +56,15 @@ class LineVisualizer:
         self.viewer = viewer
         self.fixed_line_points = None  # 一度作ったラインを保持
         self.enable_gui = gui # GUIの有効・無効フラグ
+
+        # ライン用CSV設定
+        log_dir = "./logs"
+        os.makedirs(log_dir, exist_ok=True)
+        time_date = datetime.now().strftime("%Y%m%d_%H%M%S") # yyyymmdd_hhmmssでファイル名に使用
+        self.line_csv_path = os.path.join(log_dir, f"line_log_{time_date}.csv")
+        self.line_csv_file = open(self.line_csv_path, "w", newline="")
+        self.line_csv_writer = csv.writer(self.line_csv_file)
+        self.line_csv_writer.writerow(["timestamp", "point_index", "x", "y", "z"])  # ヘッダー行
 
     def get_camera_position(self):
         """現在のカメラ位置（ワールド座標）を取得"""
@@ -86,11 +97,18 @@ class LineVisualizer:
         # サンプリング点で補間
         NUM_SAMPLES = 20
         line_points = []
+
+        index=0
         for t in np.linspace(0.0, 1.0, NUM_SAMPLES):
             px = camera_pos[0] + t * (midpoint[0] - camera_pos[0])
             py = camera_pos[1] + t * (midpoint[1] - camera_pos[1])
             pz = camera_pos[2] + t * (midpoint[2] - camera_pos[2])
             line_points.append((px, py, pz))
+
+            # CSVへ一度だけ書き込む
+            index += 1
+            timestamp = int(time.time())
+            self.line_csv_writer.writerow([timestamp, index, px, py, pz])
 
         # 固定ラインとして保持
         self.fixed_line_points = line_points
@@ -106,8 +124,8 @@ class LineVisualizer:
                 return  # まだラインを作っていない
             for p in self.fixed_line_points:
                 self.viewer.add_marker(p)
-
-
+    def close(self):
+        self.line_csv_file.close()
 
 # =====---追従制御用のラインに関してここまで---=====
 
@@ -538,12 +556,14 @@ def main(opt: argparse.Namespace):
             viewer.exit()
             zed.close()
             csv_file.close()
+            line_visualizer.close() # ラインcsvファイルの終了
             print("csv,zed,slamの終了")
 
     except KeyboardInterrupt: # Ctrl+Cで終了
         print("\n[INFO] Ctrl+C detected. Stopping safely...")
     finally:
         zed.close()
+        line_visualizer.close() # ラインcsvファイルの終了
         csv_file.close()
 
 if __name__ == "__main__":
