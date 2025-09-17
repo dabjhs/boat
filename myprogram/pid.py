@@ -7,6 +7,7 @@
 # 0902 追従制御用のライン描画を修正、yoloの位置座標補完機能を利用する形に変更
 # 0903 ライン作成は一度のみに変更、slamの精度が意外と高いため
 # 追従制御を用意
+# 着桟目標地点での着桟制御
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -37,7 +38,7 @@ def send_udp(port,stbd,bow):
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
     try:
-        message = f"$CO1,{int(port)},{int(stbd)},0,{int(bow)},*"
+        message = f"$CO1,{int(stbd)},{int(port)},0,{int(bow)},*"
         udp_socket.sendto(message.encode('utf-8'), (ip, port))
         print("message")
     except Exception as e:
@@ -65,7 +66,7 @@ time_date = datetime.now().strftime("%Y%m%d_%H%M%S") # yyyymmdd_hhmmssでファ�
 csv_path = os.path.join(log_dir, f"slam_log_{time_date}.csv")
 csv_file = open(csv_path, "w", newline="")
 csv_writer = csv.writer(csv_file)
-csv_writer.writerow(["timestamp", "x", "y", "z", "roll", "pitch", "yaw"])
+csv_writer.writerow(["x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow"])  # ヘッダー行
 # =====---CSVログ、slam用---=====
 
 # =====---追従制御用のラインに関してここから---=====
@@ -448,6 +449,11 @@ def main(opt: argparse.Namespace):
     cntrl=False
     prev_time_control = None
 
+    # スラスター記録用の変数
+    bow=0
+    stbd=0
+    port=0
+
     try: 
         while True:
             if not opt.disable_gui:
@@ -495,7 +501,10 @@ def main(opt: argparse.Namespace):
                     translation.get()[2],  # z
                     rotation[0],           # roll
                     rotation[1],           # pitch
-                    rotation[2]            # yaw
+                    rotation[2],           # yaw 以降下三行追加
+                    stbd,
+                    port,
+                    bow
                 ])
                 # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}")
                 # =====---slamログ出力用---=====
@@ -721,11 +730,11 @@ def main(opt: argparse.Namespace):
                             T_bow = Kp_theta * e_theta + Kd_theta * d_e_theta + Kp_e * e_cross
 
                             # クリップ（必要に応じ変えてください）
-                            T_bow = max(-30.0, min(30.0, T_bow))  # 例: -100..100 の範囲
+                            bow = max(-30.0, min(30.0, T_bow))  # 例: -100..100 の範囲
 
                             # (G) 後部スラスターは固定推力（ここでは表示のみ）
-                            T_left = T_left_const
-                            T_right = T_right_const
+                            port = T_left_const
+                            stbd = T_right_const
 
                             # (H) ここで実ハードに送る（あなたの船のコマンド形式に合わせる）
                             # 例（ダミー、シリアル等に合わせてフォーマットを直してください）:
@@ -740,7 +749,7 @@ def main(opt: argparse.Namespace):
                             prev_e_theta = e_theta
                             prev_time_control = now_control
 
-                            # send_udp(T_left, T_right, T_bow)  # 送信
+                            # send_udp(stbd, port, bow)  # 送信
                     # =====---ここに制御を入れましょう終了---======
 
 
