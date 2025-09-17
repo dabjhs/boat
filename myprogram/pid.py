@@ -6,6 +6,7 @@
 # 0901 船の制御を削除、追従制御用の直線を作成、描画をできるようにした(ただし改良予定)
 # 0902 追従制御用のライン描画を修正、yoloの位置座標補完機能を利用する形に変更
 # 0903 ライン作成は一度のみに変更、slamの精度が意外と高いため
+# 追従制御を用意
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -26,6 +27,24 @@ from datetime import datetime
 SERIAL_PORT = '/dev/serial/by-id/usb-Arduino__www.arduino.cc__0043_8523533303535131C2B1-if00'
 BAUD_RATE = 115200
 ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
+
+# ===== UDP設定 =====
+udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ip = "192.168.0.200"
+port = 8888
+
+def send_udp(port,stbd,bow):
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
+    try:
+        message = f"$CO1,{int(port)},{int(stbd)},0,{int(bow)},*"
+        udp_socket.sendto(message.encode('utf-8'), (ip, port))
+        print("message")
+    except Exception as e:
+        print(f"Error sending message: {e}")
+    finally:
+        udp_socket.close()
+
 
 # ===== カメラ設定 =====
 CAMERA_WIDTH = 1280
@@ -57,6 +76,10 @@ class LineVisualizer:
         self.fixed_line_points = None  # 一度作ったラインを保持
         self.enable_gui = gui # GUIの有効・無効フラグ
 
+        # 保存用: ラインを作ったときの対象の絶対座標（ワールド座標）下二行0904追加
+        self.target1_abs = None
+        self.target2_abs = None
+
         # ライン用CSV設定
         log_dir = "./logs"
         os.makedirs(log_dir, exist_ok=True)
@@ -81,6 +104,12 @@ class LineVisualizer:
         # すでにラインを作っていたらスキップ
         if self.fixed_line_points is not None:
             return
+        
+        
+        # 外部から渡された target1_abs/target2_abs（ワールド座標）を保存 0904追加
+        self.target1_abs = tuple(target1_abs)
+        self.target2_abs = tuple(target2_abs)
+
 
         # 中間点を計算
         midpoint = (
@@ -128,6 +157,93 @@ class LineVisualizer:
         self.line_csv_file.close()
 
 # =====---追従制御用のラインに関してここまで---=====
+
+# =====---スラスター制御用の関数---=====
+# ===== モード定義 =====
+MODE_FOLLOW = 0   # 追従制御
+MODE_ALIGN  = 1   # 姿勢制御
+MODE_DOCK   = 2   # 着岸
+MODE_STOP   = 3   # 停止
+
+# 閾値 [m]
+SWITCH_DIST = 5.0   # 追従→姿勢切替距離
+DOCK_DIST   = 2.0   # 姿勢→着岸切替距離
+STOP_DIST   = 0.5   # 着岸終了距離
+
+# 初期モード
+control_mode = MODE_FOLLOW
+
+# ゲイン（必要に応じ調整）
+Kp_theta = 1.2
+Kd_theta = 0.3
+Kp_e     = 0.8
+
+T_left_const  = 60.0
+T_right_const = 60.0
+
+
+def control_step(ship_pos, ship_yaw, target1_abs, target2_abs, current_angle):
+    global control_mode
+
+    # --- コーン情報 ---
+    L1 = np.array(target1_abs[:2])
+    L2 = np.array(target2_abs[:2])
+    midpoint = (L1 + L2) / 2.0
+    ship_xy = np.array(ship_pos[:2])
+
+    # コーン線の角度
+    theta_cones = math.atan2(L2[1] - L1[1], L2[0] - L1[0])
+
+    # 船と中点の距離
+    d_mid = np.linalg.norm(midpoint - ship_xy)
+
+    # 船のyaw（サーボ補正付き）
+    ship_heading = ship_yaw - math.radians(current_angle - 90.0)
+
+    # ヨー誤差
+    e_theta = math.atan2(math.sin(theta_cones - ship_heading),
+                         math.cos(theta_cones - ship_heading))
+
+    # 出力値
+    T_bow = 0.0
+    T_left = T_left_const
+    T_right = T_right_const
+
+    # ===== モードごとの処理 =====
+    if control_mode == MODE_FOLLOW:
+        dx, dy = L2[0] - L1[0], L2[1] - L1[1]
+        denom = math.hypot(dx, dy) if math.hypot(dx, dy) > 1e-6 else 1e-6
+        e_cross = (dx * (L1[1] - ship_xy[1]) - (L1[0] - ship_xy[0]) * dy) / denom
+
+        T_bow = Kp_theta * e_theta + Kp_e * e_cross
+        print(f"[FOLLOW] d_mid={d_mid:.2f}, e_cross={e_cross:.2f}, e_theta={math.degrees(e_theta):.2f}")
+
+        if d_mid < SWITCH_DIST:
+            control_mode = MODE_ALIGN
+
+    elif control_mode == MODE_ALIGN:
+        T_bow = Kp_theta * e_theta
+        print(f"[ALIGN] d_mid={d_mid:.2f}, e_theta={math.degrees(e_theta):.2f}")
+
+        if d_mid < DOCK_DIST and abs(math.degrees(e_theta)) < 5.0:
+            control_mode = MODE_DOCK
+
+    elif control_mode == MODE_DOCK:
+        T_bow = Kp_theta * e_theta * 0.5
+        T_left, T_right = 50.0, 50.0
+        print(f"[DOCK] d_mid={d_mid:.2f}, e_theta={math.degrees(e_theta):.2f}")
+
+        if d_mid < STOP_DIST:
+            control_mode = MODE_STOP
+
+    elif control_mode == MODE_STOP:
+        T_bow = 0.0
+        T_left = 0.0
+        T_right = 0.0
+        print("[STOP] Ship docked successfully.")
+
+    return T_bow, T_left, T_right, control_mode
+# =====---スラスター制御用の関数---=====
 
 def parse_args(init, opt):
     if len(opt.input_svo_file) > 0 and opt.input_svo_file.endswith(".svo"):
@@ -327,6 +443,10 @@ def main(opt: argparse.Namespace):
 
     # ライン描画、上にclassで本体あり
     line_visualizer = LineVisualizer(zed, viewer if not opt.disable_gui else None, gui=opt.disable_gui) 
+
+    # 制御開始用のフラグ
+    cntrl=False
+    prev_time_control = None
 
     try: 
         while True:
@@ -528,9 +648,99 @@ def main(opt: argparse.Namespace):
                     # print(f"3方向合成速度: {velocity:.2f} [m/s]")
                     #print(f"----------------------------------------------------")
 
+                    # ---- 追従制御ワーク ---- # 0904
+                    prev_psi_err = 0.0
+                    prev_ctrl_bow = 0.0
+
                     # =====---ここに制御を入れましょうスタート---======
 
+                    if cntrl==True:
 
+                        # =====---追従制御用のパラメーター---=====
+                        # ゲイン（実験で調整）
+                        Kp_theta = 0.05    # 進行方向（ヨー）に対する比例ゲイン
+                        Kd_theta = 0.01    # ヨー角の微分ゲイン
+                        Kp_e = 0.01        # クロストラック誤差に対するゲイン（横誤差寄与）
+
+                        # 後部スラスター（左右）は固定推力（%や任意単位）。実際に出力する場合は適宜変換
+                        thrust=40.0
+                        T_left_const = thrust
+                        T_right_const = thrust
+
+                        # 制御状態変数
+                        prev_e_theta = 0.0
+                        prev_time_control = time.time()
+                        # =====---追従制御用のパラメーターここまで---=====
+
+                        # (1) 必要な現在状態の取得
+                        # 船の現在位置（ワールド）:
+                        ship_pos = np.array(translation.get())  # (x,y,z)
+                        # 船のyaw（カメラ/zedから）: ZEDが返す角度単位に注意。ここではラジアンで扱う（変換する）
+                        zed_euler = cam_w_pose.get_euler_angles()  # [roll, pitch, yaw] - 角度単位がdegの場合は np.deg2rad
+                        # -> ここでは ZED の euler が度（deg）である想定でラジアンに直す
+                        ship_yaw = math.radians(zed_euler[2])  # rad
+
+                        # （※）カメラと船の相対向きをサーボ角から補正したい場合は下記を利用してください。
+                        # servo_angle は Arduino に保存している現在のサーボ角（deg）を把握できるならここで読み込み補正。
+                        # 例: servo_angle = current_angle  # current_angle は既にコード内で保持されている想定
+                        ship_heading = ship_yaw - math.radians(current_angle - 90.0)
+                        # ただし、ZEDのyawが既にカメラ向き（=船向きに補正済み）なら servo 補正は不要。
+
+                        # (2) ライン情報（作成済みなら line_visualizer にターゲットが入っている）
+                        if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
+                            L1 = np.array(line_visualizer.target1_abs)  # (x1,y1,z1)
+                            L2 = np.array(line_visualizer.target2_abs)  # (x2,y2,z2)
+
+                            # 2D平面（x,y）のみ使用
+                            x, y = ship_pos[0], ship_pos[1]
+                            x1, y1 = L1[0], L1[1]
+                            x2, y2 = L2[0], L2[1]
+
+                            # (A) クロストラック誤差 e の計算（符号つき）
+                            dx = x2 - x1
+                            dy = y2 - y1
+                            denom = math.hypot(dx, dy) if math.hypot(dx, dy) > 1e-6 else 1e-6
+                            e_cross = (dx * (y1 - y) - (x1 - x) * dy) / denom  # m
+
+                            # (B) ライン角 theta_line
+                            theta_line = math.atan2(dy, dx)  # rad
+
+                            # (C) 船の向き theta_ship （ここでは ship_yaw を使用）
+                            # theta_ship = ship_yaw
+                            theta_ship=ship_heading  # サーボ補正を入れたからこっち
+
+                            # (D) ヨー角誤差 e_theta を -pi..pi に正規化
+                            e_theta = math.atan2(math.sin(theta_line - theta_ship), math.cos(theta_line - theta_ship))
+
+                            # (E) 差分（微分項）
+                            now_control = time.time()
+                            dt_control = now_control - prev_time_control if prev_time_control is not None else 0.01
+                            d_e_theta = (e_theta - prev_e_theta) / dt_control if dt_control > 0 else 0.0
+
+                            # (F) バウスラスター出力（簡易PD + クロストラック補正）
+                            T_bow = Kp_theta * e_theta + Kd_theta * d_e_theta + Kp_e * e_cross
+
+                            # クリップ（必要に応じ変えてください）
+                            T_bow = max(-30.0, min(30.0, T_bow))  # 例: -100..100 の範囲
+
+                            # (G) 後部スラスターは固定推力（ここでは表示のみ）
+                            T_left = T_left_const
+                            T_right = T_right_const
+
+                            # (H) ここで実ハードに送る（あなたの船のコマンド形式に合わせる）
+                            # 例（ダミー、シリアル等に合わせてフォーマットを直してください）:
+                            # bow_cmd = f"BOW:{T_bow:.2f}\n".encode()
+                            # ser.write(bow_cmd)
+                            # stern_cmd = f"STERN:{T_left:.2f},{T_right:.2f}\n".encode()
+                            # ser.write(stern_cmd)
+
+                            # (I) デバッグ出力
+                            print(f"[CONTROL] e_cross={e_cross:.3f} m, e_theta={math.degrees(e_theta):.2f} deg, T_bow={T_bow:.2f}")
+                            # 状態保存
+                            prev_e_theta = e_theta
+                            prev_time_control = now_control
+
+                            # send_udp(T_left, T_right, T_bow)  # 送信
                     # =====---ここに制御を入れましょう終了---======
 
 
@@ -541,6 +751,8 @@ def main(opt: argparse.Namespace):
                     if key == ord('q'):
                         quit = True
                         break
+                    if key == ord('c'):
+                        cntrl=True                   
                 # ----物体検出の描画
 
             else : 
@@ -583,62 +795,3 @@ if __name__ == "__main__":
         print("Specify only input_svo_file or ip_address, or none to use wired camera, not both. Exit program")
         exit()
     main(opt)
-
-
-''' # 0903で一時使用したヘッドレスモード非対応のやつ
-class LineVisualizer:
-    def __init__(self, zed, viewer):
-        self.zed = zed
-        self.viewer = viewer
-        self.fixed_line_points = None  # 一度作ったラインを保持
-
-    def get_camera_position(self):
-        """現在のカメラ位置（ワールド座標）を取得"""
-        cam_pose = sl.Pose()
-        state = self.zed.get_position(cam_pose, sl.REFERENCE_FRAME.WORLD)
-        if state == sl.POSITIONAL_TRACKING_STATE.OK:
-            return np.array(cam_pose.get_translation(sl.Translation()).get())
-        return None
-
-    def create_line_once(self, target1_abs, target2_abs):
-        """
-        2物体の中間点とカメラ位置を結ぶ直線を、一度だけ作成
-        """
-        # すでにラインを作っていたらスキップ
-        if self.fixed_line_points is not None:
-            return
-
-        # 中間点を計算
-        midpoint = (
-            (target1_abs[0] + target2_abs[0]) / 2.0,
-            (target1_abs[1] + target2_abs[1]) / 2.0,
-            (target1_abs[2] + target2_abs[2]) / 2.0
-        )
-
-        # カメラ位置を取得
-        camera_pos = self.get_camera_position()
-        if camera_pos is None:
-            return  # SLAMがまだ安定していないときはスキップ
-
-        # サンプリング点で補間
-        NUM_SAMPLES = 20
-        line_points = []
-        for t in np.linspace(0.0, 1.0, NUM_SAMPLES):
-            px = camera_pos[0] + t * (midpoint[0] - camera_pos[0])
-            py = camera_pos[1] + t * (midpoint[1] - camera_pos[1])
-            pz = camera_pos[2] + t * (midpoint[2] - camera_pos[2])
-            line_points.append((px, py, pz))
-
-        # 固定ラインとして保持
-        self.fixed_line_points = line_points
-
-        # 初回描画
-        self.redraw_fixed_line()
-
-    def redraw_fixed_line(self):
-        """固定されたラインを再描画"""
-        if self.fixed_line_points is None:
-            return  # まだラインを作っていない
-        for p in self.fixed_line_points:
-            self.viewer.add_marker(p)
-'''

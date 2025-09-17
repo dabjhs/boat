@@ -1,0 +1,87 @@
+                    # =====---ここに制御を入れましょうスタート---======
+
+                    if cntrl==True:
+
+                        # =====---追従制御用のパラメーター---=====
+                        # ゲイン（実験で調整）
+                        Kp_theta = 1.2    # 進行方向（ヨー）に対する比例ゲイン
+                        Kd_theta = 0.3    # ヨー角の微分ゲイン
+                        Kp_e = 0.8        # クロストラック誤差に対するゲイン（横誤差寄与）
+
+                        # 後部スラスター（左右）は固定推力（%や任意単位）。実際に出力する場合は適宜変換
+                        T_left_const = 60.0
+                        T_right_const = 60.0
+
+                        # 制御状態変数
+                        prev_e_theta = 0.0
+                        prev_time_control = time.time()
+                        # =====---追従制御用のパラメーターここまで---=====
+
+                        # (1) 必要な現在状態の取得
+                        # 船の現在位置（ワールド）:
+                        ship_pos = np.array(translation.get())  # (x,y,z)
+                        # 船のyaw（カメラ/zedから）: ZEDが返す角度単位に注意。ここではラジアンで扱う（変換する）
+                        zed_euler = cam_w_pose.get_euler_angles()  # [roll, pitch, yaw] - 角度単位がdegの場合は np.deg2rad
+                        # -> ここでは ZED の euler が度（deg）である想定でラジアンに直す
+                        ship_yaw = math.radians(zed_euler[2])  # rad
+
+                        # （※）カメラと船の相対向きをサーボ角から補正したい場合は下記を利用してください。
+                        # servo_angle は Arduino に保存している現在のサーボ角（deg）を把握できるならここで読み込み補正。
+                        # 例: servo_angle = current_angle  # current_angle は既にコード内で保持されている想定
+                        ship_heading = ship_yaw - math.radians(current_angle - 90.0)
+                        # ただし、ZEDのyawが既にカメラ向き（=船向きに補正済み）なら servo 補正は不要。
+
+                        # (2) ライン情報（作成済みなら line_visualizer にターゲットが入っている）
+                        if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
+                            L1 = np.array(line_visualizer.target1_abs)  # (x1,y1,z1)
+                            L2 = np.array(line_visualizer.target2_abs)  # (x2,y2,z2)
+
+                            # 2D平面（x,y）のみ使用
+                            x, y = ship_pos[0], ship_pos[1]
+                            x1, y1 = L1[0], L1[1]
+                            x2, y2 = L2[0], L2[1]
+
+                            # (A) クロストラック誤差 e の計算（符号つき）
+                            dx = x2 - x1
+                            dy = y2 - y1
+                            denom = math.hypot(dx, dy) if math.hypot(dx, dy) > 1e-6 else 1e-6
+                            e_cross = (dx * (y1 - y) - (x1 - x) * dy) / denom  # m
+
+                            # (B) ライン角 theta_line
+                            theta_line = math.atan2(dy, dx)  # rad
+
+                            # (C) 船の向き theta_ship （ここでは ship_yaw を使用）
+                            # theta_ship = ship_yaw
+                            theta_ship=ship_heading  # サーボ補正を入れたからこっち
+
+                            # (D) ヨー角誤差 e_theta を -pi..pi に正規化
+                            e_theta = math.atan2(math.sin(theta_line - theta_ship), math.cos(theta_line - theta_ship))
+
+                            # (E) 差分（微分項）
+                            now_control = time.time()
+                            dt_control = now_control - prev_time_control if prev_time_control is not None else 0.01
+                            d_e_theta = (e_theta - prev_e_theta) / dt_control if dt_control > 0 else 0.0
+
+                            # (F) バウスラスター出力（簡易PD + クロストラック補正）
+                            T_bow = Kp_theta * e_theta + Kd_theta * d_e_theta + Kp_e * e_cross
+
+                            # クリップ（必要に応じ変えてください）
+                            T_bow = max(-30.0, min(30.0, T_bow))  # 例: -100..100 の範囲
+
+                            # (G) 後部スラスターは固定推力（ここでは表示のみ）
+                            T_left = T_left_const
+                            T_right = T_right_const
+
+                            # (H) ここで実ハードに送る（あなたの船のコマンド形式に合わせる）
+                            # 例（ダミー、シリアル等に合わせてフォーマットを直してください）:
+                            # bow_cmd = f"BOW:{T_bow:.2f}\n".encode()
+                            # ser.write(bow_cmd)
+                            # stern_cmd = f"STERN:{T_left:.2f},{T_right:.2f}\n".encode()
+                            # ser.write(stern_cmd)
+
+                            # (I) デバッグ出力
+                            print(f"[CONTROL] e_cross={e_cross:.3f} m, e_theta={math.degrees(e_theta):.2f} deg, T_bow={T_bow:.2f}")
+                            # 状態保存
+                            prev_e_theta = e_theta
+                            prev_time_control = now_control
+                    # =====---ここに制御を入れましょう終了---======
