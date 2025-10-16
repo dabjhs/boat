@@ -7,6 +7,7 @@
 # 0902 追従制御用のライン描画を修正、yoloの位置座標補完機能を利用する形に変更
 # 0903 ライン作成は一度のみに変更、slamの精度が意外と高いため
 # 追従制御を用意
+# 着桟目標地点での着桟制御
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -29,17 +30,14 @@ BAUD_RATE = 115200
 ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
 
 # ===== UDP設定 =====
-udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-ip = "192.168.0.200"
-port = 8888
-
 def send_udp(port,stbd,bow):
+    ip = "192.168.0.200"
+    # port = 8888 # 名前空間がportでバッティングするため
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
     try:
-        message = f"$CO1,{int(port)},{int(stbd)},0,{int(bow)},*"
-        udp_socket.sendto(message.encode('utf-8'), (ip, port))
-        print("message")
+        message = f"$CO1,{int(stbd)},{int(port)},0,{int(bow)},*"
+        udp_socket.sendto(message.encode('utf-8'), (ip, 8888))
+        print(message)
     except Exception as e:
         print(f"Error sending message: {e}")
     finally:
@@ -65,7 +63,7 @@ time_date = datetime.now().strftime("%Y%m%d_%H%M%S") # yyyymmdd_hhmmssでファ�
 csv_path = os.path.join(log_dir, f"slam_log_{time_date}.csv")
 csv_file = open(csv_path, "w", newline="")
 csv_writer = csv.writer(csv_file)
-csv_writer.writerow(["timestamp", "x", "y", "z", "roll", "pitch", "yaw"])
+csv_writer.writerow(["x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow"])  # ヘッダー行
 # =====---CSVログ、slam用---=====
 
 # =====---追従制御用のラインに関してここから---=====
@@ -320,6 +318,8 @@ def main(opt: argparse.Namespace):
 
     tracking_params = sl.PositionalTrackingParameters() #set parameters for Positional Tracking
     tracking_params.enable_imu_fusion = True
+    tracking_params.set_floor_as_origin = True  # ← これで地面に対して水平固定
+    tracking_params.set_gravity_as_origin = True  # （オプション）IMU重力方向に基づいて水平補正
     tracking_params.mode = sl.POSITIONAL_TRACKING_MODE.GEN_1
     status = zed.enable_positional_tracking(tracking_params) #enable Positional Tracking
     if status != sl.ERROR_CODE.SUCCESS:
@@ -448,6 +448,11 @@ def main(opt: argparse.Namespace):
     cntrl=False
     prev_time_control = None
 
+    # スラスター記録用の変数
+    bow=0
+    stbd=0
+    port=0
+
     try: 
         while True:
             if not opt.disable_gui:
@@ -495,9 +500,12 @@ def main(opt: argparse.Namespace):
                     translation.get()[2],  # z
                     rotation[0],           # roll
                     rotation[1],           # pitch
-                    rotation[2]            # yaw
+                    rotation[2],           # yaw 以降下三行追加
+                    stbd,
+                    port,
+                    bow
                 ])
-                # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}")
+                print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}, roll={rotation[0]:.2f}, pitch={rotation[1]:.2f}, yaw={rotation[2]:.2f} | stbd={stbd} port={port} bow={bow}")
                 # =====---slamログ出力用---=====
             
 
@@ -688,59 +696,21 @@ def main(opt: argparse.Namespace):
 
                         # (2) ライン情報（作成済みなら line_visualizer にターゲットが入っている）
                         if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
-                            L1 = np.array(line_visualizer.target1_abs)  # (x1,y1,z1)
-                            L2 = np.array(line_visualizer.target2_abs)  # (x2,y2,z2)
+                            
+                            ship_pos = np.array(translation.get())
+                            zed_euler = cam_w_pose.get_euler_angles()
+                            ship_yaw = math.radians(zed_euler[2])
 
-                            # 2D平面（x,y）のみ使用
-                            x, y = ship_pos[0], ship_pos[1]
-                            x1, y1 = L1[0], L1[1]
-                            x2, y2 = L2[0], L2[1]
+                            bow, port, stbd, control_mode = control_step(
+                                ship_pos=ship_pos,
+                                ship_yaw=ship_yaw,
+                                target1_abs=line_visualizer.target1_abs,
+                                target2_abs=line_visualizer.target2_abs,
+                                current_angle=current_angle
+                            )
 
-                            # (A) クロストラック誤差 e の計算（符号つき）
-                            dx = x2 - x1
-                            dy = y2 - y1
-                            denom = math.hypot(dx, dy) if math.hypot(dx, dy) > 1e-6 else 1e-6
-                            e_cross = (dx * (y1 - y) - (x1 - x) * dy) / denom  # m
 
-                            # (B) ライン角 theta_line
-                            theta_line = math.atan2(dy, dx)  # rad
-
-                            # (C) 船の向き theta_ship （ここでは ship_yaw を使用）
-                            # theta_ship = ship_yaw
-                            theta_ship=ship_heading  # サーボ補正を入れたからこっち
-
-                            # (D) ヨー角誤差 e_theta を -pi..pi に正規化
-                            e_theta = math.atan2(math.sin(theta_line - theta_ship), math.cos(theta_line - theta_ship))
-
-                            # (E) 差分（微分項）
-                            now_control = time.time()
-                            dt_control = now_control - prev_time_control if prev_time_control is not None else 0.01
-                            d_e_theta = (e_theta - prev_e_theta) / dt_control if dt_control > 0 else 0.0
-
-                            # (F) バウスラスター出力（簡易PD + クロストラック補正）
-                            T_bow = Kp_theta * e_theta + Kd_theta * d_e_theta + Kp_e * e_cross
-
-                            # クリップ（必要に応じ変えてください）
-                            T_bow = max(-30.0, min(30.0, T_bow))  # 例: -100..100 の範囲
-
-                            # (G) 後部スラスターは固定推力（ここでは表示のみ）
-                            T_left = T_left_const
-                            T_right = T_right_const
-
-                            # (H) ここで実ハードに送る（あなたの船のコマンド形式に合わせる）
-                            # 例（ダミー、シリアル等に合わせてフォーマットを直してください）:
-                            # bow_cmd = f"BOW:{T_bow:.2f}\n".encode()
-                            # ser.write(bow_cmd)
-                            # stern_cmd = f"STERN:{T_left:.2f},{T_right:.2f}\n".encode()
-                            # ser.write(stern_cmd)
-
-                            # (I) デバッグ出力
-                            print(f"[CONTROL] e_cross={e_cross:.3f} m, e_theta={math.degrees(e_theta):.2f} deg, T_bow={T_bow:.2f}")
-                            # 状態保存
-                            prev_e_theta = e_theta
-                            prev_time_control = now_control
-
-                            # send_udp(T_left, T_right, T_bow)  # 送信
+                            send_udp(50, 50, bow)  # 送信
                     # =====---ここに制御を入れましょう終了---======
 
 
