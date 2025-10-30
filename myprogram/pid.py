@@ -7,6 +7,8 @@
 # 0902 追従制御用のライン描画を修正、yoloの位置座標補完機能を利用する形に変更
 # 0903 ライン作成は一度のみに変更、slamの精度が意外と高いため
 # 追従制御を用意
+# 着桟目標地点での着桟制御
+# distanceによるport stbdの制御はok
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -29,17 +31,14 @@ BAUD_RATE = 115200
 ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
 
 # ===== UDP設定 =====
-udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-ip = "192.168.0.200"
-port = 8888
-
 def send_udp(port,stbd,bow):
+    ip = "192.168.0.200"
+    # port = 8888 # 名前空間がportでバッティングするため
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)  # ブロードキャスト有効化
     try:
-        message = f"$CO1,{int(port)},{int(stbd)},0,{int(bow)},*"
-        udp_socket.sendto(message.encode('utf-8'), (ip, port))
-        print("message")
+        message = f"$CO1,{int(stbd)},{int(port)},0,{int(bow)},*"
+        udp_socket.sendto(message.encode('utf-8'), (ip, 8888))
+        print(message)
     except Exception as e:
         print(f"Error sending message: {e}")
     finally:
@@ -65,7 +64,7 @@ time_date = datetime.now().strftime("%Y%m%d_%H%M%S") # yyyymmdd_hhmmssでファ�
 csv_path = os.path.join(log_dir, f"slam_log_{time_date}.csv")
 csv_file = open(csv_path, "w", newline="")
 csv_writer = csv.writer(csv_file)
-csv_writer.writerow(["timestamp", "x", "y", "z", "roll", "pitch", "yaw"])
+csv_writer.writerow(["x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow", "distance"])  # ヘッダー行
 # =====---CSVログ、slam用---=====
 
 # =====---追従制御用のラインに関してここから---=====
@@ -181,69 +180,77 @@ Kp_e     = 0.8
 T_left_const  = 60.0
 T_right_const = 60.0
 
+def barthing(step,psi,ship_pos, line_p1, line_p2):
+    
+    if step=="tracking":
+        CD=0.5
+        # numpy配列化
+        ship_pos = np.array(ship_pos[:2])
+        p1 = np.array(line_p1[:2])
+        p2 = np.array(line_p2[:2])
 
-def control_step(ship_pos, ship_yaw, target1_abs, target2_abs, current_angle):
-    global control_mode
+        # ライン方向ベクトル
+        line_vec = p2 - p1
+        line_unit = line_vec / np.linalg.norm(line_vec)
 
-    # --- コーン情報 ---
-    L1 = np.array(target1_abs[:2])
-    L2 = np.array(target2_abs[:2])
-    midpoint = (L1 + L2) / 2.0
-    ship_xy = np.array(ship_pos[:2])
+        # 船の位置ベクトル
+        rel_vec = ship_pos - p1
 
-    # コーン線の角度
-    theta_cones = math.atan2(L2[1] - L1[1], L2[0] - L1[0])
+        # 進行方向成分（ライン上投影距離）
+        cd = np.dot(rel_vec, line_unit)
 
-    # 船と中点の距離
-    d_mid = np.linalg.norm(midpoint - ship_xy)
+        # 横方向偏差（法線成分、符号付き）
+        dev = np.cross(line_unit, rel_vec)  # z成分が偏差の符号を持つ
+        if np.isscalar(dev):
+            dev = dev  # numpy crossがスカラーを返すケース
 
-    # 船のyaw（サーボ補正付き）
-    ship_heading = ship_yaw - math.radians(current_angle - 90.0)
+        # atan2で目標角度（符号付き）
+        alpha = math.atan2(dev, cd)
+        e_theta=psi - alpha
 
-    # ヨー誤差
-    e_theta = math.atan2(math.sin(theta_cones - ship_heading),
-                         math.cos(theta_cones - ship_heading))
+        return dev, cd
 
-    # 出力値
-    T_bow = 0.0
-    T_left = T_left_const
-    T_right = T_right_const
 
-    # ===== モードごとの処理 =====
-    if control_mode == MODE_FOLLOW:
-        dx, dy = L2[0] - L1[0], L2[1] - L1[1]
-        denom = math.hypot(dx, dy) if math.hypot(dx, dy) > 1e-6 else 1e-6
-        e_cross = (dx * (L1[1] - ship_xy[1]) - (L1[0] - ship_xy[0]) * dy) / denom
+    if step=="berth":
+        stbd=100
+        port=-100
+        return stbd,port
 
-        T_bow = Kp_theta * e_theta + Kp_e * e_cross
-        print(f"[FOLLOW] d_mid={d_mid:.2f}, e_cross={e_cross:.2f}, e_theta={math.degrees(e_theta):.2f}")
+def stern(step,distance,Kp=0.2, Ki=0.01, Kd=0.1,prev_error=[0.0], integral=[0.0], prev_time=[None]):
+    mode=1
+    if mode==1 and step=="tracking":
+        # 偏差 e = 距離 - 目標距離(1m)
+        e = distance - 1
+        print("e:",e)
 
-        if d_mid < SWITCH_DIST:
-            control_mode = MODE_ALIGN
+        # 時間差 dt
+        now = time.time()
+        dt = now - prev_time[0] if prev_time[0] is not None else 0.1
+        prev_time[0] = now
 
-    elif control_mode == MODE_ALIGN:
-        T_bow = Kp_theta * e_theta
-        print(f"[ALIGN] d_mid={d_mid:.2f}, e_theta={math.degrees(e_theta):.2f}")
+        # 積分項と微分項
+        integral[0] += e * dt
+        derivative = (e - prev_error[0]) / dt if dt > 0 else 0.0
+        prev_error[0] = e
 
-        if d_mid < DOCK_DIST and abs(math.degrees(e_theta)) < 5.0:
-            control_mode = MODE_DOCK
+        # PID制御出力
+        pid_out = Kp * e + Kd * derivative + Ki * integral[0]
 
-    elif control_mode == MODE_DOCK:
-        T_bow = Kp_theta * e_theta * 0.5
-        T_left, T_right = 50.0, 50.0
-        print(f"[DOCK] d_mid={d_mid:.2f}, e_theta={math.degrees(e_theta):.2f}")
+        # スラスター出力
+        stbd = 100.0 * pid_out
+        port = 100.0 * pid_out
+        stbd = max(-100, min(100, stbd))
+        port = max(-100, min(100, port))
+        if e < 0.1:
+            step="berth"
 
-        if d_mid < STOP_DIST:
-            control_mode = MODE_STOP
+        return step, stbd, port
+    
 
-    elif control_mode == MODE_STOP:
-        T_bow = 0.0
-        T_left = 0.0
-        T_right = 0.0
-        print("[STOP] Ship docked successfully.")
-
-    return T_bow, T_left, T_right, control_mode
-# =====---スラスター制御用の関数---=====
+    if step=="berth":
+        stbd=100
+        port=-100
+        return step,stbd,port
 
 def parse_args(init, opt):
     if len(opt.input_svo_file) > 0 and opt.input_svo_file.endswith(".svo"):
@@ -320,6 +327,8 @@ def main(opt: argparse.Namespace):
 
     tracking_params = sl.PositionalTrackingParameters() #set parameters for Positional Tracking
     tracking_params.enable_imu_fusion = True
+    # tracking_params.set_floor_as_origin = True  # ← これで地面に対して水平固定 これあるとslamが不安定になる
+    tracking_params.set_gravity_as_origin = True  # （オプション）IMU重力方向に基づいて水平補正
     tracking_params.mode = sl.POSITIONAL_TRACKING_MODE.GEN_1
     status = zed.enable_positional_tracking(tracking_params) #enable Positional Tracking
     if status != sl.ERROR_CODE.SUCCESS:
@@ -382,26 +391,11 @@ def main(opt: argparse.Namespace):
     image_left = sl.Mat()
     cam_w_pose = sl.Pose()
     image_scale = (display_resolution.width/camera_config.resolution.width,display_resolution.height/camera_config.resolution.height)
-
-
+    
     runtime = sl.RuntimeParameters()
-    # camera_pose = sl.Pose()
-
-    # If there is a part of the image containing a static zone, the tracking accuracy will be significantly impacted
-    # The region of interest auto detection is a feature that can be used to remove such zone by masking the irrelevant area of the image.
-    # The region of interest can be loaded from a file :
     roi = sl.Mat()
     roi_name = "roi_mask.png"
-    #roi.read(roi_name)
-    #zed.set_region_of_interest(roi, [sl.MODULE.POSITIONAL_TRACKING])
-    # or alternatively auto detected at runtime:
     roi_param = sl.RegionOfInterestParameters()
-
-    # If the region of interest is not loaded from a file, the auto detection can be enabled
-    # if opt.roi_mask_file == "":
-    #     roi_param.auto_apply_module = {sl.MODULE.DEPTH, sl.MODULE.POSITIONAL_TRACKING}
-    #     zed.start_region_of_interest_auto_detection(roi_param)
-    #     print("[Sample]  Region Of Interest auto detection is running.")
 
     camera_info = zed.get_camera_information()
     # Create OpenGL viewer
@@ -421,7 +415,7 @@ def main(opt: argparse.Namespace):
 
     objects = sl.Objects() 
     runtime_parameters = sl.RuntimeParameters()
-    runtime_parameters.confidence_threshold = 50
+    runtime_parameters.confidence_threshold = 80
 
     # デバッグ用----
     err = zed.retrieve_measure(point_cloud, sl.MEASURE.XYZRGBA, sl.MEM.CPU, pc_resolution)
@@ -447,6 +441,14 @@ def main(opt: argparse.Namespace):
     # 制御開始用のフラグ
     cntrl=False
     prev_time_control = None
+
+    # スラスター記録用の変数
+    bow=0
+    stbd=0
+    port=0
+    e_distance=0.0
+
+    step="tracking" # 制御ステップ管理用変数
 
     try: 
         while True:
@@ -485,20 +487,6 @@ def main(opt: argparse.Namespace):
                     positions = [obj.position for obj in objects.object_list]
                     for pos in positions:
                         viewer.add_marker(pos)
-
-                # =====---slamログ出力用---=====
-                rotation = cam_w_pose.get_euler_angles()
-                # ログ出力
-                csv_writer.writerow([
-                    translation.get()[0],  # x
-                    translation.get()[1],  # y
-                    translation.get()[2],  # z
-                    rotation[0],           # roll
-                    rotation[1],           # pitch
-                    rotation[2]            # yaw
-                ])
-                # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}")
-                # =====---slamログ出力用---=====
             
 
                 # 物体検出の描画---
@@ -518,10 +506,16 @@ def main(opt: argparse.Namespace):
                         # X座標で左→右の順に並べる（相対座標のxを使用）
                         objs_sorted = sorted(objects.object_list, key=lambda obj: obj.position[0])
 
-                        target1_rel = objs_sorted[0].position  # 相対座標
+                        target1_rel = objs_sorted[0].position  # 相対座標（カメラ基準）
                         target2_rel = objs_sorted[1].position
 
-                        # 絶対座標（カメラの現在位置 + 相対位置）
+                        # ======== カメラ座標系距離（YOLO距離と同義）========
+                        # obj.position はカメラ原点(0,0,0)から見た位置
+                        dist1_cam = np.linalg.norm(target1_rel)
+                        dist2_cam = np.linalg.norm(target2_rel)
+                        avg_dist_cam = (dist1_cam + dist2_cam) / 2.0
+
+                        # ======== ワールド座標（絶対）に変換 ========
                         target1_abs = (
                             cam_tx + target1_rel[0],
                             cam_ty + target1_rel[1],
@@ -532,30 +526,29 @@ def main(opt: argparse.Namespace):
                             cam_ty + target2_rel[1],
                             cam_tz + target2_rel[2]
                         )
-                        
-                        # === ここで一度だけラインを作る ===
+
+                        # 一度だけラインを作成
                         line_visualizer.create_line_once(target1_abs, target2_abs)
 
-                        # ユークリッド距離
-                        dist1 = (target1_abs[0]**2 + target1_abs[1]**2 + target1_abs[2]**2)**0.5
-                        dist2 = (target2_abs[0]**2 + target2_abs[1]**2 + target2_abs[2]**2)**0.5
-                        e = dist1 - dist2
+                        # ======== SLAMワールド座標系での距離 ========
+                        dist1 = np.linalg.norm(np.array(target1_abs) - np.array([cam_tx, cam_ty, cam_tz]))
+                        dist2 = np.linalg.norm(np.array(target2_abs) - np.array([cam_tx, cam_ty, cam_tz]))
+                        e_distance = (dist1 + dist2) / 2.0
 
-                        # print(f"[DETECTED] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+                        # ======== デバッグ表示 ========
+                        # print(f"[DETECTED] CameraDist(avg)={avg_dist_cam:.3f}m | WorldDist(avg)={e_distance:.3f}m")
 
-                        # 絶対座標を保存しておく（次のループ用）
+                        # 絶対座標を保存（次ループ用）
                         prev_target1_abs = target1_abs
                         prev_target2_abs = target2_abs
 
 
-
                     else:
-                        # 物体が2個検出されなかった場合、過去の絶対座標があればそれを使ってラインを描画 0903
+                        # 物体が2個検出されなかった場合、過去の絶対座標があればそれを使ってラインを描画
                         if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
                             line_visualizer.create_line_once(prev_target1_abs, prev_target2_abs)
 
-                        # 過去の絶対座標がある場合、現在のカメラ座標との差分で距離を再計算
-                        if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
+                            # 距離を再計算（ワールド座標系）
                             vec1 = (
                                 prev_target1_abs[0] - cam_tx,
                                 prev_target1_abs[1] - cam_ty,
@@ -566,11 +559,71 @@ def main(opt: argparse.Namespace):
                                 prev_target2_abs[1] - cam_ty,
                                 prev_target2_abs[2] - cam_tz
                             )
-                            dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
-                            dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
-                            e_dist = dist1 - dist2
+                            dist1 = np.linalg.norm(vec1)
+                            dist2 = np.linalg.norm(vec2)
+                            e_distance = (dist1 + dist2) / 2.0
+
+                            # print(f"[NO DETECT] WorldDist(avg)={e_distance:.3f}m")
+
+                    # if len(objects.object_list) == 2:
+                    #     # X座標で左→右の順に並べる（相対座標のxを使用）
+                    #     objs_sorted = sorted(objects.object_list, key=lambda obj: obj.position[0])
+
+                    #     target1_rel = objs_sorted[0].position  # 相対座標
+                    #     target2_rel = objs_sorted[1].position
+
+                    #     # 絶対座標（カメラの現在位置 + 相対位置）
+                    #     target1_abs = (
+                    #         cam_tx + target1_rel[0],
+                    #         cam_ty + target1_rel[1],
+                    #         cam_tz + target1_rel[2]
+                    #     )
+                    #     target2_abs = (
+                    #         cam_tx + target2_rel[0],
+                    #         cam_ty + target2_rel[1],
+                    #         cam_tz + target2_rel[2]
+                    #     )
+                        
+                    #     # === ここで一度だけラインを作る ===
+                    #     line_visualizer.create_line_once(target1_abs, target2_abs)
+
+                    #     # ユークリッド距離
+                    #     dist1 = (target1_abs[0]**2 + target1_abs[1]**2 + target1_abs[2]**2)**0.5
+                    #     dist2 = (target2_abs[0]**2 + target2_abs[1]**2 + target2_abs[2]**2)**0.5
+                    #     e_distance = (dist1 + dist2)/2
+
+                    #     # print(f"[DETECTED] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+
+                    #     # 絶対座標を保存しておく（次のループ用）
+                    #     prev_target1_abs = target1_abs
+                    #     prev_target2_abs = target2_abs
+
+
+
+                    # else:
+                    #     # 物体が2個検出されなかった場合、過去の絶対座標があればそれを使ってラインを描画 0903
+                    #     if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
+                    #         line_visualizer.create_line_once(prev_target1_abs, prev_target2_abs)
+
+                    #     # 過去の絶対座標がある場合、現在のカメラ座標との差分で距離を再計算
+                    #     if 'prev_target1_abs' in locals() and 'prev_target2_abs' in locals():
+                    #         vec1 = (
+                    #             prev_target1_abs[0] - cam_tx,
+                    #             prev_target1_abs[1] - cam_ty,
+                    #             prev_target1_abs[2] - cam_tz
+                    #         )
+                    #         vec2 = (
+                    #             prev_target2_abs[0] - cam_tx,
+                    #             prev_target2_abs[1] - cam_ty,
+                    #             prev_target2_abs[2] - cam_tz
+                    #         )
+                    #         dist1 = (vec1[0]**2 + vec1[1]**2 + vec1[2]**2)**0.5
+                    #         dist2 = (vec2[0]**2 + vec2[1]**2 + vec2[2]**2)**0.5
+                    #         e_distance = (dist1 + dist2)/2
 
                             # print(f"[NO DETECT] dist1 = {dist1:.3f} m, dist2 = {dist2:.3f} m, e = {e:.3f} m")
+                    
+                    # e_distance = (dist1 + dist2)/2
                     # 検出された物体が2個のとき --- # 偏差eの計算および、目標物体の絶対座標保存
 
 
@@ -639,110 +692,107 @@ def main(opt: argparse.Namespace):
                     prev_time = current_time
                     # =====--- サーボモーターPID制御 ---======
 
-                    # 線形速度用のやつ
-                    twist = cam_w_pose.twist
-                    linear_vel = twist[:3]
-                    angular_vel = twist[3:]
-                    # print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
-                    velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
-                    # print(f"3方向合成速度: {velocity:.2f} [m/s]")
-                    #print(f"----------------------------------------------------")
+                # 線形速度用のやつ
+                twist = cam_w_pose.twist
+                linear_vel = twist[:3]
+                angular_vel = twist[3:]
+                # print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
+                velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
+                # print(f"3方向合成速度: {velocity:.2f} [m/s]")
+                #print(f"----------------------------------------------------")
 
-                    # ---- 追従制御ワーク ---- # 0904
-                    prev_psi_err = 0.0
-                    prev_ctrl_bow = 0.0
+                # 制御用の変数の変換、座標系が異なるため
+                # =====-----変数類-----======
+                cam_yaw =rotation[2]/math.pi*180  # ZEDカメラのy軸(カメラのyaw角度)
+                ship_yaw= cam_yaw - (current_angle - 90.0)  # 船の進行方向のyaw角度、サーボ角度で補正
+                ship_x = translation.get()[2]  # .RIGHT_HANDED_Y_UPにおけるz座標
+                ship_y = -translation.get()[0]  # .RIGHT_HANDED_Y_UPにおけるx座標
 
-                    # =====---ここに制御を入れましょうスタート---======
 
-                    if cntrl==True:
+                # =====-----変数類終了-----======
 
-                        # =====---追従制御用のパラメーター---=====
-                        # ゲイン（実験で調整）
-                        Kp_theta = 0.05    # 進行方向（ヨー）に対する比例ゲイン
-                        Kd_theta = 0.01    # ヨー角の微分ゲイン
-                        Kp_e = 0.01        # クロストラック誤差に対するゲイン（横誤差寄与）
+                # =====---ここに制御を入れましょうスタート---======
 
-                        # 後部スラスター（左右）は固定推力（%や任意単位）。実際に出力する場合は適宜変換
-                        thrust=40.0
-                        T_left_const = thrust
-                        T_right_const = thrust
+                # if cntrl==True:
 
-                        # 制御状態変数
-                        prev_e_theta = 0.0
-                        prev_time_control = time.time()
-                        # =====---追従制御用のパラメーターここまで---=====
+                # =====---追従制御用のパラメーター---=====
+                # ゲイン（実験で調整）
+                Kp_theta = 0.05    # 進行方向（ヨー）に対する比例ゲイン
+                Kd_theta = 0.01    # ヨー角の微分ゲイン
+                Kp_e = 0.01        # クロストラック誤差に対するゲイン（横誤差寄与）
 
-                        # (1) 必要な現在状態の取得
-                        # 船の現在位置（ワールド）:
-                        ship_pos = np.array(translation.get())  # (x,y,z)
-                        # 船のyaw（カメラ/zedから）: ZEDが返す角度単位に注意。ここではラジアンで扱う（変換する）
-                        zed_euler = cam_w_pose.get_euler_angles()  # [roll, pitch, yaw] - 角度単位がdegの場合は np.deg2rad
-                        # -> ここでは ZED の euler が度（deg）である想定でラジアンに直す
-                        ship_yaw = math.radians(zed_euler[2])  # rad
+                # 後部スラスター（左右）は固定推力（%や任意単位）。実際に出力する場合は適宜変換
+                thrust=40.0
+                T_left_const = thrust
+                T_right_const = thrust
 
-                        # （※）カメラと船の相対向きをサーボ角から補正したい場合は下記を利用してください。
-                        # servo_angle は Arduino に保存している現在のサーボ角（deg）を把握できるならここで読み込み補正。
-                        # 例: servo_angle = current_angle  # current_angle は既にコード内で保持されている想定
-                        ship_heading = ship_yaw - math.radians(current_angle - 90.0)
-                        # ただし、ZEDのyawが既にカメラ向き（=船向きに補正済み）なら servo 補正は不要。
+                # 制御状態変数
+                prev_e_theta = 0.0
+                prev_time_control = time.time()
+                # =====---追従制御用のパラメーターここまで---=====
 
-                        # (2) ライン情報（作成済みなら line_visualizer にターゲットが入っている）
-                        if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
-                            L1 = np.array(line_visualizer.target1_abs)  # (x1,y1,z1)
-                            L2 = np.array(line_visualizer.target2_abs)  # (x2,y2,z2)
+                # (1) 必要な現在状態の取得
+                # 船の現在位置（ワールド）:
+                ship_pos = np.array(translation.get())  # (x,y,z)
+                # 船のyaw（カメラ/zedから）: ZEDが返す角度単位に注意。ここではラジアンで扱う（変換する）
+                zed_euler = cam_w_pose.get_euler_angles()  # [roll, pitch, yaw] - 角度単位がdegの場合は np.deg2rad
+                # -> ここでは ZED の euler が度（deg）である想定でラジアンに直す
+                ship_yaw = math.radians(zed_euler[2])  # rad
 
-                            # 2D平面（x,y）のみ使用
-                            x, y = ship_pos[0], ship_pos[1]
-                            x1, y1 = L1[0], L1[1]
-                            x2, y2 = L2[0], L2[1]
+                # （※）カメラと船の相対向きをサーボ角から補正したい場合は下記を利用してください。
+                # servo_angle は Arduino に保存している現在のサーボ角（deg）を把握できるならここで読み込み補正。
+                # 例: servo_angle = current_angle  # current_angle は既にコード内で保持されている想定
+                ship_heading = ship_yaw - math.radians(current_angle - 90.0)
+                # ただし、ZEDのyawが既にカメラ向き（=船向きに補正済み）なら servo 補正は不要。
 
-                            # (A) クロストラック誤差 e の計算（符号つき）
-                            dx = x2 - x1
-                            dy = y2 - y1
-                            denom = math.hypot(dx, dy) if math.hypot(dx, dy) > 1e-6 else 1e-6
-                            e_cross = (dx * (y1 - y) - (x1 - x) * dy) / denom  # m
+                # (2) ライン情報（作成済みなら line_visualizer にターゲットが入っている）
+                if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
+                    #ライン追従制御
 
-                            # (B) ライン角 theta_line
-                            theta_line = math.atan2(dy, dx)  # rad
+                    #ライン切片
+                    L1 = line_visualizer.target1_abs
+                    L2 = line_visualizer.target2_abs
+                    ship_pos = (translation.get()[0], translation.get()[2]) #船のx,z座標
+                    zed_euler = cam_w_pose.get_euler_angles()
+                    camera_yaw=math.radians(zed_euler[2])
+                    psi = camera_yaw - math.radians(current_angle - 90.0) # current_angleがdegがradか要検証
 
-                            # (C) 船の向き theta_ship （ここでは ship_yaw を使用）
-                            # theta_ship = ship_yaw
-                            theta_ship=ship_heading  # サーボ補正を入れたからこっち
+                    # bow = barthing(psi,ship_pos, (L1[0], L1[2]), (L2[0], L2[2]))
+                    step, stbd,port= stern(step, e_distance)
+                    
+                    # ship_pos = np.array(translation.get())
+                    # zed_euler = cam_w_pose.get_euler_angles()
+                    # ship_yaw = math.radians(zed_euler[2])
 
-                            # (D) ヨー角誤差 e_theta を -pi..pi に正規化
-                            e_theta = math.atan2(math.sin(theta_line - theta_ship), math.cos(theta_line - theta_ship))
+                    # bow, port, stbd, control_mode = control_step(
+                    #     ship_pos=ship_pos,
+                    #     ship_yaw=ship_yaw,
+                    #     target1_abs=line_visualizer.target1_abs,
+                    #     target2_abs=line_visualizer.target2_abs,
+                    #     current_angle=current_angle
+                    # )
 
-                            # (E) 差分（微分項）
-                            now_control = time.time()
-                            dt_control = now_control - prev_time_control if prev_time_control is not None else 0.01
-                            d_e_theta = (e_theta - prev_e_theta) / dt_control if dt_control > 0 else 0.0
+                    # send_udp(50, 50, bow)  # 送信
+                # =====---ここに制御を入れましょう終了---======
 
-                            # (F) バウスラスター出力（簡易PD + クロストラック補正）
-                            T_bow = Kp_theta * e_theta + Kd_theta * d_e_theta + Kp_e * e_cross
-
-                            # クリップ（必要に応じ変えてください）
-                            T_bow = max(-30.0, min(30.0, T_bow))  # 例: -100..100 の範囲
-
-                            # (G) 後部スラスターは固定推力（ここでは表示のみ）
-                            T_left = T_left_const
-                            T_right = T_right_const
-
-                            # (H) ここで実ハードに送る（あなたの船のコマンド形式に合わせる）
-                            # 例（ダミー、シリアル等に合わせてフォーマットを直してください）:
-                            # bow_cmd = f"BOW:{T_bow:.2f}\n".encode()
-                            # ser.write(bow_cmd)
-                            # stern_cmd = f"STERN:{T_left:.2f},{T_right:.2f}\n".encode()
-                            # ser.write(stern_cmd)
-
-                            # (I) デバッグ出力
-                            print(f"[CONTROL] e_cross={e_cross:.3f} m, e_theta={math.degrees(e_theta):.2f} deg, T_bow={T_bow:.2f}")
-                            # 状態保存
-                            prev_e_theta = e_theta
-                            prev_time_control = now_control
-
-                            # send_udp(T_left, T_right, T_bow)  # 送信
-                    # =====---ここに制御を入れましょう終了---======
-
+                # =====---slamログ出力用---=====
+                rotation = cam_w_pose.get_euler_angles()
+                # ログ出力
+                csv_writer.writerow([
+                    translation.get()[0],  # x
+                    translation.get()[1],  # y
+                    translation.get()[2],  # z
+                    rotation[0],           # roll
+                    rotation[1],           # pitch
+                    rotation[2],           # yaw 以降下三行追加
+                    stbd,
+                    port,
+                    bow,
+                    e_distance
+                ])
+                # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}, roll={rotation[0]:.2f}, pitch={rotation[1]:.2f}, yaw={rotation[2]:.2f} | stbd={stbd} port={port} bow={bow}")
+                print("distance={:.2f}m stbd={} port={}".format(e_distance, stbd, port))
+                # =====---slamログ出力用---=====
 
                 # 表示するウィンドウ追加
                 if not opt.disable_gui:
@@ -751,8 +801,8 @@ def main(opt: argparse.Namespace):
                     if key == ord('q'):
                         quit = True
                         break
-                    if key == ord('c'):
-                        cntrl=True                   
+                    # if key == ord('c'): # ここコメントアウト、制御ここからはネストをネストを一つ上
+                    #     cntrl=True                   
                 # ----物体検出の描画
 
             else : 
