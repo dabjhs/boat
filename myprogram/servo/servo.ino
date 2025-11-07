@@ -5,9 +5,9 @@ String inputString = "";
 int targetAngle = 90;  // 初期角度
 
 // サーボ仕様
-const int minPulse = 900;   // パルス幅最小値
-const int maxPulse = 2100;  // パルス幅最大値
-const int maxAngle = 200;   // 限界角度
+const int minPulse = 650;   // パルス幅最小値
+const int maxPulse = 2350;  // パルス幅最大値
+const int maxAngle = 180;   // 限界角度
 
 void setup() {
   Serial.begin(115200);

@@ -144,7 +144,7 @@ def main(opt: argparse.Namespace):
     # Setting custom OD runtime parameters
     detection_parameters_rt = sl.CustomObjectDetectionRuntimeParameters()
     # Default properties, apply to all object class
-    detection_parameters_rt.object_detection_properties.detection_confidence_threshold = 30
+    detection_parameters_rt.object_detection_properties.detection_confidence_threshold = 80 #物体検出閾値
     # Specific properties, override the default properties
     props_dict = {
         1: sl.CustomObjectDetectionProperties(),
@@ -430,6 +430,12 @@ def main(opt: argparse.Namespace):
                     velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
                     # print(f"3方向合成速度: {velocity:.2f} [m/s]")
                     #print(f"----------------------------------------------------")
+
+                    # デバッグ用----
+                    zed_euler = cam_w_pose.get_euler_angles()
+                    camera_yaw=math.degrees(zed_euler[1])
+                    psi= camera_yaw-(current_angle-90)
+                    print(f"カメラ: {camera_yaw:.2f}, 船首角: {psi:.2f}, サーボ角度: {current_angle}")
 
 
                 # 表示するウィンドウ追加
