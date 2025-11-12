@@ -9,6 +9,7 @@
 # 追従制御を用意
 # 着桟目標地点での着桟制御
 # distanceによるport stbdの制御はok,int型に変えた
+# 1112 pid完成、追従、着桟ok
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -139,12 +140,17 @@ class LineVisualizer:
             timestamp = int(time.time())
             self.line_csv_writer.writerow([timestamp, index, px, py, pz])
 
+        startpoint=[]
+
         # 固定ラインとして保持
         self.fixed_line_points = line_points
 
         # 初回描画
         if not self.enable_gui:
             self.redraw_fixed_line()
+
+        self.mid=np.array(midpoint, dtype=float)
+        self.end=np.array(camera_pos, dtype=float)
 
     def redraw_fixed_line(self):
         """固定されたラインを再描画"""
@@ -157,65 +163,6 @@ class LineVisualizer:
         self.line_csv_file.close()
 
 # =====---追従制御用のラインに関してここまで---=====
-
-# =====---スラスター制御用の関数---=====
-# ===== モード定義 =====
-MODE_FOLLOW = 0   # 追従制御
-MODE_ALIGN  = 1   # 姿勢制御
-MODE_DOCK   = 2   # 着岸
-MODE_STOP   = 3   # 停止
-
-# 閾値 [m]
-SWITCH_DIST = 5.0   # 追従→姿勢切替距離
-DOCK_DIST   = 2.0   # 姿勢→着岸切替距離
-STOP_DIST   = 0.5   # 着岸終了距離
-
-# 初期モード
-control_mode = MODE_FOLLOW
-
-# ゲイン（必要に応じ調整）
-Kp_theta = 1.2
-Kd_theta = 0.3
-Kp_e     = 0.8
-
-T_left_const  = 60.0
-T_right_const = 60.0
-
-# def bow_thrust(step,psi,ship_pos, line_p1, line_p2):
-    
-#     if step=="tracking":
-#         CD=0.5
-#         # numpy配列化
-#         ship_pos = np.array(ship_pos[:2])
-#         p1 = np.array(line_p1[:2])
-#         p2 = np.array(line_p2[:2])
-
-#         # ライン方向ベクトル
-#         line_vec = p2 - p1
-#         line_unit = line_vec / np.linalg.norm(line_vec)
-
-#         # 船の位置ベクトル
-#         rel_vec = ship_pos - p1
-
-#         # 進行方向成分（ライン上投影距離）
-#         cd = np.dot(rel_vec, line_unit)
-
-#         # 横方向偏差（法線成分、符号付き）
-#         dev = np.cross(line_unit, rel_vec)  # z成分が偏差の符号を持つ
-#         if np.isscalar(dev):
-#             dev = dev  # numpy crossがスカラーを返すケース
-
-#         # atan2で目標角度（符号付き）
-#         alpha = math.atan2(dev, cd)
-#         e_theta=psi - alpha
-
-#         return dev, cd
-
-
-#     if step=="berth":
-#         stbd=100
-#         port=-100
-#         return stbd,port
 
 def wrap_to_180(a):
     return (a + 180) % 360 - 180
@@ -230,10 +177,10 @@ def bow_thruster(
     L1, L2,          # 目標ラインの2点 (x, z)
     target1_abs,    # コーン1の絶対座標 (x, z)
     target2_abs,    # コーン2の絶対座標 (x, z)
-    cd=-0.5,          # ルックアヘッド距離[m]
-    Kp=0.8,          # 比例ゲイン
-    Ki=0.05,         # 積分ゲイン
-    Kd=0.2,          # 微分ゲイン
+    cd=1.0,          # ルックアヘッド距離[m]
+    Kp=0.01,          # 比例ゲイン
+    Ki=0.0005,         # 積分ゲイン
+    Kd=0.008,          # 微分ゲイン
     prev_e=[0.0],   # 前回誤差を保持
     integral=[0.0], # 積分項を保持
     prev_time=[None] # 時間管理
@@ -250,11 +197,11 @@ def bow_thruster(
         # === 1. ライン角 ===
         dx = L2[0] - L1[0]
         dz = L2[1] - L1[1]
-        denom = math.hypot(dx, dz)
+        denom = math.hypot(dx, dz) # ユークリッド距離の推定
         if denom < 1e-6:
             return 0.0  # 無効なライン
 
-        theta_line = math.degrees(math.atan2(dz, dx))
+        course_line = math.degrees(math.atan2(dz, dx))-90
 
         # === 2. 符号付きクロストラック誤差 ===
         x, z = ship_pos
@@ -268,10 +215,10 @@ def bow_thruster(
         alpha = math.degrees(math.atan2(dev, cd))
 
         # === 4. 目標角度 ===
-        theta_target = theta_line + alpha
+        theta_target = course_line - alpha
 
         # === 5. 誤差計算 ===
-        e = wrap_to_180(theta_target - psi)
+        e = wrap_to_180(theta_target + psi)
 
         # === 6. PID時間処理 ===
         now = time.time()
@@ -292,20 +239,22 @@ def bow_thruster(
         bow=int(bow)
 
         # === 10. デバッグ用出力 ===
-        print(f"[TRACKING] dev={dev:.3f} m, α={(alpha):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
-        print(f"dx={dx:.3f}, dz={dz:.3f}, ship={ship_pos}, L1={L1}, L2={L2}")
-        print(f"vx={vx:.3f}, vz={vz:.3f}, sx={sx:.3f}, sz={sz:.3f}, dev={dev:.3f}")
+        print(f"[TRACKING] line={course_line:.2f}°, psi={psi:.2f}°, theta_target={theta_target:.2f}°, dev={dev:.3f}m, α={(alpha):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
 
         return bow
     
     if step=="berth":
         # === 1. コーン間のライン角度 ===
         dx = target2_abs[0] - target1_abs[0]
-        dz = target2_abs[1] - target1_abs[1]
-        theta_line = math.degrees(math.atan2(dz, dx))  # ライン角 [deg]
+        dz = target2_abs[2] - target1_abs[2]
+        # dx= target1_abs[0]-target2_abs[0]  # 船首側から見たライン方向に修正
+        # dz= target1_abs[2]-target2_abs[2]
+        target_line = math.degrees(math.atan2(dz, dx))-90  # ライン角 [deg]  # ラインに直交する目標角度
+        theta_target = target_line  # 着桟時はライン角に直交する方向へ向ける
 
         # === 2. 誤差計算 ===
-        e = wrap_to_180(theta_line - psi)
+        # e = wrap_to_180(psi+theta_target)  # -90で正面合わせ
+        e=psi + theta_target
 
         # === 3. 時間差分 ===
         now = time.time()
@@ -325,16 +274,16 @@ def bow_thruster(
         bow = max(-70, min(70, bow))
 
         # === 7. デバッグ出力 ===
-        print(f"[ALIGN] θ_line={(theta_line):.2f}°, ψ={(psi):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
+        print(f"[ALIGN] line={(target_line):.2f}°, psi={(psi):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
 
         bow=int(bow)
 
         return bow
 
-def stern(step,distance,Kp=1.0, Ki=0.01, Kd=0.5,prev_error=[0.0], integral=[0.0], prev_time=[None]):
+def stern(step,distance,Kp=0.1, Ki=0.01, Kd=0.5,prev_error=[0.0], integral=[0.0], prev_time=[None]):
     if step=="tracking":
         # 偏差 e = 距離 - 目標距離(1m)
-        e_stop = distance - 1
+        e_stop = distance - 2
 
         # 時間差 dt
         now = time.time()
@@ -361,8 +310,8 @@ def stern(step,distance,Kp=1.0, Ki=0.01, Kd=0.5,prev_error=[0.0], integral=[0.0]
     
 
     if step=="berth":
-        stbd=100
-        port=-100
+        stbd=-100
+        port=100
         return step,stbd,port
 
 def parse_args(init, opt):
@@ -768,26 +717,17 @@ def main(opt: argparse.Namespace):
                 if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
                     #ライン追従制御
 
-                    R = cam_w_pose.get_rotation_matrix()
-                    R_np = np.array(R.r).reshape((3,3))
-
-                    # カメラ基準 -> ワールド座標へ変換（この target*_abs_vec を control に使う）
-                    target1_abs_vec = np.array([cam_tx, cam_ty, cam_tz]) + R_np @ np.array(target1_rel)
-                    target2_abs_vec = np.array([cam_tx, cam_ty, cam_tz]) + R_np @ np.array(target2_rel)
-
-                    # world-frame の船位置（x,z）
-                    ship_world_x = translation.get()[0]
-                    ship_world_z = translation.get()[2]
-
-                    # L1,L2 を world-frame の x,z として用意（そのまま dev 計算へ渡す）
-                    L1_w = (float(target1_abs_vec[0]), float(target1_abs_vec[2]))  # (x, z)
-                    L2_w = (float(target2_abs_vec[0]), float(target2_abs_vec[2]))
+                    L1 = line_visualizer.mid
+                    L2 = line_visualizer.end
 
                     # ship_pos を world-frame の (x,z) にする
-                    ship_pos = (ship_world_x, ship_world_z)
+                    ship_pos = (translation.get()[0], translation.get()[2]) #船のx,z座標
+                    zed_euler = cam_w_pose.get_euler_angles()
+                    camera_yaw=math.degrees(zed_euler[2]) #弧度法に変換
+                    psi = camera_yaw - (current_angle - 90.0) #弧度法で計算、psiはカメラ角度-サーボモータ角度(-90で正面)
 
-                    # ここで dev を計算する関数を呼ぶ（例: bow_thruster は L1_w,L2_w を受け取る）
-                    bow = bow_thruster(step, ship_pos, psi, L1_w, L2_w, (target1_abs_vec[0], target1_abs_vec[2]), (target2_abs_vec[0], target2_abs_vec[2]))
+                    # ここで dev を計算する関数を呼ぶ
+                    bow = bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
                     step, stbd,port= stern(step, e_distance)
                     # print("distance={:.3f} stbd={} port={}".format(e_distance, stbd, port))
                     
@@ -847,6 +787,8 @@ def main(opt: argparse.Namespace):
         zed.close()
         line_visualizer.close() # ラインcsvファイルの終了
         csv_file.close()
+        fin_servo = 90
+        ser.write(f"{fin_servo}\n".encode())
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
