@@ -66,7 +66,7 @@ time_date = datetime.now().strftime("%Y%m%d_%H%M%S") # yyyymmdd_hhmmssでファ�
 csv_path = os.path.join(log_dir, f"slam_log_{time_date}.csv")
 csv_file = open(csv_path, "w", newline="")
 csv_writer = csv.writer(csv_file)
-csv_writer.writerow(["x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow", "distance","ship_yaw"])  # ヘッダー行
+csv_writer.writerow(["step","x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow", "distance","ship_yaw","dev","theta","e"])  # ヘッダー行
 # =====---CSVログ、slam用---=====
 
 # =====---追従制御用のラインに関してここから---=====
@@ -178,9 +178,6 @@ def bow_thruster(
     target1_abs,    # コーン1の絶対座標 (x, z)
     target2_abs,    # コーン2の絶対座標 (x, z)
     cd=1.0,          # ルックアヘッド距離[m]
-    Kp=0.01,          # 比例ゲイン
-    Ki=0.0005,         # 積分ゲイン
-    Kd=0.008,          # 微分ゲイン
     prev_e=[0.0],   # 前回誤差を保持
     integral=[0.0], # 積分項を保持
     prev_time=[None] # 時間管理
@@ -193,6 +190,9 @@ def bow_thruster(
         - 船位置 ship_pos
         - cd: ルックアヘッド距離（固定0.5m）
         """
+        Kp=0.01 # 比例ゲイン
+        Ki=0.0005 # 積分ゲイン
+        Kd=0.008 # 微分ゲイン
 
         # === 1. ライン角 ===
         dx = L2[0] - L1[0]
@@ -231,7 +231,7 @@ def bow_thruster(
         prev_e[0] = e
 
         # === 8. PID制御出力 ===
-        pid_out = Kp * e + Ki * integral[0] + Kd * derivative
+        pid_out = Kp * e + Kd * derivative + Ki * integral[0]
 
         # === 9. バウスラスター出力 ===
         bow = 100.0 * pid_out
@@ -241,9 +241,14 @@ def bow_thruster(
         # === 10. デバッグ用出力 ===
         print(f"[TRACKING] line={course_line:.2f}°, psi={psi:.2f}°, theta_target={theta_target:.2f}°, dev={dev:.3f}m, α={(alpha):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
 
-        return bow
+        return bow, course_line, dev,e
     
     if step=="berth":
+        Kp=0.01 # 比例ゲイン
+        Ki=0.005 # 積分ゲイン
+        Kd=0.008 # 微分ゲイン
+        dev=0.0 #記録用
+
         # === 1. コーン間のライン角度 ===
         dx = target2_abs[0] - target1_abs[0]
         dz = target2_abs[2] - target1_abs[2]
@@ -253,7 +258,7 @@ def bow_thruster(
         theta_target = target_line  # 着桟時はライン角に直交する方向へ向ける
 
         # === 2. 誤差計算 ===
-        # e = wrap_to_180(psi+theta_target)  # -90で正面合わせ
+        # e = wrap_to_180(psi+theta_target)  
         e=psi + theta_target
 
         # === 3. 時間差分 ===
@@ -267,23 +272,21 @@ def bow_thruster(
         prev_e[0] = e
 
         # === 5. PID出力 ===
-        pid_out = Kp * e + Ki * integral[0] + Kd * derivative
+        pid_out = Kp * e + Kd * derivative + Ki * integral[0] #pid項
 
         # === 6. バウスラスター出力（制限付き）===
         bow = 70.0 * pid_out
-        bow = max(-70, min(70, bow))
+        bow = int(max(-70, min(70, bow)))
 
         # === 7. デバッグ出力 ===
         print(f"[ALIGN] line={(target_line):.2f}°, psi={(psi):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
 
-        bow=int(bow)
+        return bow, target_line, dev,e
 
-        return bow
-
-def stern(step,distance,Kp=0.1, Ki=0.01, Kd=0.5,prev_error=[0.0], integral=[0.0], prev_time=[None]):
+def stern(step,distance,Kp=0.5, Ki=0.002, Kd=0.1,prev_error=[0.0], integral=[0.0], prev_time=[None]):
     if step=="tracking":
         # 偏差 e = 距離 - 目標距離(1m)
-        e_stop = distance - 2
+        e_stop = distance - 1.3
 
         # 時間差 dt
         now = time.time()
@@ -303,6 +306,7 @@ def stern(step,distance,Kp=0.1, Ki=0.01, Kd=0.5,prev_error=[0.0], integral=[0.0]
         port = 100.0 * pid_out
         stbd = int(max(-100, min(100, stbd)))
         port = int(max(-100, min(100, port)))
+        print(f"距離{e_stop}m")
         if e_stop < 0.1:
             step="berth"
 
@@ -511,6 +515,9 @@ def main(opt: argparse.Namespace):
     port=0
     e_distance=0.0
     psi=0.0
+    dev=0.0
+    theta=0.0
+    e_=0.0
 
     step="tracking" # 制御ステップ管理用変数
 
@@ -727,7 +734,7 @@ def main(opt: argparse.Namespace):
                     psi = camera_yaw - (current_angle - 90.0) #弧度法で計算、psiはカメラ角度-サーボモータ角度(-90で正面)
 
                     # ここで dev を計算する関数を呼ぶ
-                    bow = bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
+                    bow ,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
                     step, stbd,port= stern(step, e_distance)
                     # print("distance={:.3f} stbd={} port={}".format(e_distance, stbd, port))
                     
@@ -738,6 +745,7 @@ def main(opt: argparse.Namespace):
                 rotation = cam_w_pose.get_euler_angles()
                 # ログ出力
                 csv_writer.writerow([
+                    step,
                     translation.get()[0],  # x
                     translation.get()[1],  # y
                     translation.get()[2],  # z
@@ -748,7 +756,10 @@ def main(opt: argparse.Namespace):
                     port,
                     bow,
                     e_distance,
-                    psi
+                    psi,
+                    dev,
+                    theta,
+                    e_
                 ])
                 # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}, roll={rotation[0]:.2f}, pitch={rotation[1]:.2f}, yaw={rotation[2]:.2f} | stbd={stbd} port={port} bow={bow}")
                 # print("bow={}".format(bow))
