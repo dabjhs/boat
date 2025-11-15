@@ -231,7 +231,7 @@ def bow_thruster(
         prev_e[0] = e
 
         # === 8. PID制御出力 ===
-        pid_out = Kp * e + Kd * derivative + Ki * integral[0]
+        pid_out = Kp * e + Kd * derivative # + Ki * integral[0]
 
         # === 9. バウスラスター出力 ===
         bow = 100.0 * pid_out
@@ -272,7 +272,7 @@ def bow_thruster(
         prev_e[0] = e
 
         # === 5. PID出力 ===
-        pid_out = Kp * e + Kd * derivative + Ki * integral[0] #pid項
+        pid_out = Kp * e + Kd * derivative #+ Ki * integral[0] #pid項
 
         # === 6. バウスラスター出力（制限付き）===
         bow = 70.0 * pid_out
@@ -511,6 +511,7 @@ def main(opt: argparse.Namespace):
 
     # スラスター記録用の変数
     bow=0
+    bow_pre=0
     stbd=0
     port=0
     e_distance=0.0
@@ -606,7 +607,7 @@ def main(opt: argparse.Namespace):
                         # ======== SLAMワールド座標系での距離 ========
                         dist1 = np.linalg.norm(np.array(target1_abs) - np.array([cam_tx, cam_ty, cam_tz]))
                         dist2 = np.linalg.norm(np.array(target2_abs) - np.array([cam_tx, cam_ty, cam_tz]))
-                        e_distance = (dist1 + dist2) / 2.0
+                        e_distance = (dist1 + dist2) / 2.0 # 物標距離
 
                         # ======== デバッグ表示 ========
                         # print(f"[DETECTED] CameraDist(avg)={avg_dist_cam:.3f}m | WorldDist(avg)={e_distance:.3f}m")
@@ -733,10 +734,14 @@ def main(opt: argparse.Namespace):
                     camera_yaw=math.degrees(zed_euler[2]) #弧度法に変換
                     psi = camera_yaw - (current_angle - 90.0) #弧度法で計算、psiはカメラ角度-サーボモータ角度(-90で正面)
 
-                    # ここで dev を計算する関数を呼ぶ
-                    bow ,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
+                    # スラスター計算用関数
                     step, stbd,port= stern(step, e_distance)
+                    bow_ ,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
                     # print("distance={:.3f} stbd={} port={}".format(e_distance, stbd, port))
+
+                    # # 平均化フィルター
+                    # bow = int((bow_ + bow_pre) / 2)
+                    # bow_pre = bow_
                     
                     send_udp(port, stbd, bow)  # 送信
                 # =====---ここに制御を入れましょう終了---======
