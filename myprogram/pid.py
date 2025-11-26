@@ -1,15 +1,6 @@
-# 0806 yoloで2物体検出時に変更
-# 0807 targetの絶対座標を保存しておくコードを追記
-# サーボモーター実装完了
-# スラスターのpid制御を削除、ログ機能はslamの６自由度に変更
-# 0828 ヘッドレスモード追加
-# 0901 船の制御を削除、追従制御用の直線を作成、描画をできるようにした(ただし改良予定)
-# 0902 追従制御用のライン描画を修正、yoloの位置座標補完機能を利用する形に変更
-# 0903 ライン作成は一度のみに変更、slamの精度が意外と高いため
-# 追従制御を用意
-# 着桟目標地点での着桟制御
-# distanceによるport stbdの制御はok,int型に変えた
 # 1112 pid完成、追従、着桟ok
+# ちゃんと前後方向や横方向の着桟で制御を行いましょう、の実装をします
+# 1126 それぞれ積分項の配列を分けました
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -178,9 +169,9 @@ def bow_thruster(
     target1_abs,    # コーン1の絶対座標 (x, z)
     target2_abs,    # コーン2の絶対座標 (x, z)
     cd=1.0,          # ルックアヘッド距離[m]
-    prev_e=[0.0],   # 前回誤差を保持
-    integral=[0.0], # 積分項を保持
-    prev_time=[None] # 時間管理
+    prev_e1=[0.0],   # 前回誤差を保持
+    integral1=[0.0], # 積分項を保持
+    prev_time1=[None] # 時間管理
 ):
     if step=="tracking":
         """
@@ -222,13 +213,13 @@ def bow_thruster(
 
         # === 6. PID時間処理 ===
         now = time.time()
-        dt = now - prev_time[0] if prev_time[0] is not None else 0.1
-        prev_time[0] = now
+        dt = now - prev_time1[0] if prev_time1[0] is not None else 0.1
+        prev_time1[0] = now
 
         # === 7. 積分・微分 ===
-        integral[0] += e * dt
-        derivative = (e - prev_e[0]) / dt if dt > 0 else 0.0
-        prev_e[0] = e
+        integral1[0] += e * dt
+        derivative = (e - prev_e1[0]) / dt if dt > 0 else 0.0
+        prev_e1[0] = e
 
         # === 8. PID制御出力 ===
         pid_out = Kp * e + Kd * derivative # + Ki * integral[0]
@@ -263,13 +254,13 @@ def bow_thruster(
 
         # === 3. 時間差分 ===
         now = time.time()
-        dt = now - prev_time[0] if prev_time[0] is not None else 0.1
-        prev_time[0] = now
+        dt = now - prev_time1[0] if prev_time1[0] is not None else 0.1
+        prev_time1[0] = now
 
         # === 4. 積分項・微分項 ===
-        integral[0] += e * dt
-        derivative = (e - prev_e[0]) / dt if dt > 0 else 0.0
-        prev_e[0] = e
+        integral1[0] += e * dt
+        derivative = (e - prev_e1[0]) / dt if dt > 0 else 0.0
+        prev_e1[0] = e
 
         # === 5. PID出力 ===
         pid_out = Kp * e + Kd * derivative #+ Ki * integral[0] #pid項
@@ -283,23 +274,28 @@ def bow_thruster(
 
         return bow, target_line, dev,e
 
-def stern(step,distance,Kp=0.5, Ki=0.002, Kd=0.1,prev_error=[0.0], integral=[0.0], prev_time=[None]):
+def stern(step,dist1,dist2,Kp=0.5, Ki=0.002, Kd=0.1,
+          prev_e2=[0.0], 
+          integral2=[0.0],integral3=[0.0],integral4=[0.0],
+          prev_time2=[None],prev_time3=[None],prev_time4=[None]):
+    distance = (dist1 + dist2) / 2.0
+    dist_center = dist1 - dist2
     if step=="tracking":
         # 偏差 e = 距離 - 目標距離(1m)
         e_stop = distance - 1.3
 
         # 時間差 dt
         now = time.time()
-        dt = now - prev_time[0] if prev_time[0] is not None else 0.1
-        prev_time[0] = now
+        dt = now - prev_time2[0] if prev_time2[0] is not None else 0.1
+        prev_time2[0] = now
 
         # 積分項と微分項
-        integral[0] += e_stop * dt
-        derivative = (e_stop - prev_error[0]) / dt if dt > 0 else 0.0
-        prev_error[0] = e_stop
+        integral2[0] += e_stop * dt
+        derivative = (e_stop - prev_e2[0]) / dt if dt > 0 else 0.0
+        prev_e2[0] = e_stop
 
         # PID制御出力
-        pid_out = Kp * e_stop + Kd * derivative + Ki * integral[0]
+        pid_out = Kp * e_stop + Kd * derivative + Ki * integral2[0]
 
         # スラスター出力
         stbd = 100.0 * pid_out
@@ -314,8 +310,49 @@ def stern(step,distance,Kp=0.5, Ki=0.002, Kd=0.1,prev_error=[0.0], integral=[0.0
     
 
     if step=="berth":
-        stbd=-100
-        port=100
+        #--==forward、前方向==--
+        # 偏差 e = 距離 - 目標距離(1m)
+        e_forward=dist_center
+
+        # 時間差 dt
+        now = time.time()
+        dt = now - prev_time2[0] if prev_time2[0] is not None else 0.1
+        prev_time2[0] = now
+
+        # 積分項と微分項
+        integral3[0] += e_stop * dt
+        derivative = (e_stop - prev_e2[0]) / dt if dt > 0 else 0.0
+        prev_e2[0] = e_stop
+
+        # PID制御出力
+        pid_out = Kp * e_stop + Kd * derivative + Ki * integral3[0]
+        f_stbd = 50 * pid_out
+        f_port = 50 * pid_out
+
+        # --==right and left 横方向,rl==--
+        e_stop = distance - 0.8
+        # 時間差 dt
+        now = time.time()
+        dt = now - prev_time4[0] if prev_time4[0] is not None else 0.1
+        prev_time4[0] = now
+
+        # 積分項と微分項
+        integral4[0] += e_stop * dt
+        derivative = (e_stop - prev_e2[0]) / dt if dt > 0 else 0.0
+        prev_e2[0] = e_stop
+
+        # PID制御出力
+        pid_out = Kp * e_stop + Kd * derivative + Ki * integral4[0]
+        rl_stbd = 50 * pid_out
+        rl_port = -50 * pid_out
+
+
+        # スラスター出力
+        stbd = f_stbd + rl_stbd
+        port = f_port + rl_port
+        distance = (dist1 + dist2) / 2.0
+        stbd = int(max(-100, min(100, stbd)))
+        port = int(max(-100, min(100, port)))
         return step,stbd,port
 
 def parse_args(init, opt):
@@ -735,8 +772,8 @@ def main(opt: argparse.Namespace):
                     psi = camera_yaw - (current_angle - 90.0) #弧度法で計算、psiはカメラ角度-サーボモータ角度(-90で正面)
 
                     # スラスター計算用関数
-                    step, stbd,port= stern(step, e_distance)
-                    bow_ ,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
+                    step, stbd,port= stern(step, dist1,dist2)
+                    bow,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
                     # print("distance={:.3f} stbd={} port={}".format(e_distance, stbd, port))
 
                     # # 平均化フィルター
