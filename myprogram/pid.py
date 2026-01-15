@@ -607,6 +607,15 @@ def main(opt: argparse.Namespace):
     video_initialized = False
     try:
         while True:
+
+            # 物体検出の描画用変数初期化---
+            target1_x = np.nan
+            target1_y = np.nan
+            target1_z = np.nan
+            target2_x = np.nan
+            target2_y = np.nan
+            target2_z = np.nan
+
             if not opt.disable_gui:
                 if not viewer.is_available():
                     break
@@ -715,6 +724,10 @@ def main(opt: argparse.Namespace):
                         # 絶対座標を保存（次ループ用）
                         prev_target1_abs = target1_abs
                         prev_target2_abs = target2_abs
+
+                        # csv用に準備、値がない場合はNaNになる
+                        target1_x, target1_y, target1_z = target1_abs
+                        target2_x, target2_y, target2_z = target2_abs
 
 
                     else:
@@ -873,6 +886,13 @@ def main(opt: argparse.Namespace):
                     linear_vel[0], # 線速度の測定、xyzの順
                     linear_vel[1],
                     linear_vel[2],
+                    "","","","","", #ライン用予備行
+                    target1_x,
+                    target1_y,
+                    target1_z,
+                    target2_x,
+                    target2_y,
+                    target2_z
                 ])
                 if video_initialized:
                     video_writer.write(image_ocv)
