@@ -1,4 +1,4 @@
-# 1216 一旦コメントアウトについて 911で検索せよ
+# 0113 一旦コメントアウトについて 911で検索せよ
 # 0107 録画機能を追加
 # 速度をとれるようにした、poseの座標系をworldとcameraで分けた
 import ogl_viewer.tracking_viewer as gl
@@ -24,12 +24,13 @@ ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
 
 # ===== UDP設定 =====
 def send_udp(port,stbd,bow):
-    ip = "192.168.0.200"
+    # ip = "192.168.0.200"
+    ip="255.255.255.255"
     # port = 8888 # 名前空間がportでバッティングするため
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1) 
     try:
-        message = f"$CO1,{int(-stbd)},{int(port)},0,{int(bow)},*"
+        message = f"$CO1,{int(stbd)},{int(port)},0,{int(bow)},*"
         udp_socket.sendto(message.encode('utf-8'), (ip, 8888))
         print(message)
     except Exception as e:
@@ -172,7 +173,8 @@ def log_csv(zed, viewer):
     csv_writer = csv.writer(csv_file)
     csv_writer.writerow(["step","x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow", "distance","ship_yaw","dev","theta","e",
                          "date_time","e_stop","dist_center","vx","vy","vz",
-                         "stanp","point_index", "line_x", "line_y", "line_z"]) # ヘッダー行
+                         "stanp","point_index", "line_x", "line_y", "line_z",# 下のcone6個は新規追加
+                         "cone1_x","cone1_y","cone1_z","cone2_x","cone2_y","cone2_z"]) # ヘッダー行
 
     line_visualizer = LineVisualizer(zed, viewer, gui=True, csv_writer=csv_writer)
 
@@ -249,19 +251,18 @@ def bow_thruster(
         pid_out = Kp * e + Kd * derivative0 + Ki * integral1[0]
 
         # === 9. バウスラスター出力 ===
-        bow = 30 * pid_out
+        bow = 50 * pid_out
         bow = max(-100 ,min(100, bow))  # 制限 [-100, 100]%
-        # bow = -bow
         bow=int(bow)
 
         # === 10. デバッグ用出力 ===
         print(f"[TRACKING] line={course_line:.2f}°, psi={psi:.2f}°, theta_target={theta_target:.2f}°, dev={dev:.3f}m, α={(alpha):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
 
-        return bow, course_line, dev,e # 一旦コメントアウト 911
+        return bow, course_line, dev,e
     
     if step=="berth":
         Kp=0.01 # 比例ゲイン
-        Ki=0.005 # 積分ゲイン
+        Ki=0.001 # 積分ゲイン
         Kd=0.008 # 微分ゲイン
         dev=0.0 #記録用
 
@@ -288,7 +289,7 @@ def bow_thruster(
         prev_e1[0] = e
 
         # === 5. PID出力 ===
-        pid_out = Kp * e + Kd * derivative1 + Ki * integral1[0] #pid項
+        pid_out = Kp * e + Kd * derivative1 # + Ki * integral1[0] #pid項、i項一旦コメントアウト 911
 
         # === 6. バウスラスター出力（制限付き）===
         bow = 50 * pid_out
@@ -297,7 +298,7 @@ def bow_thruster(
         # === 7. デバッグ出力 ===
         print(f"[ALIGN] line={(target_line):.2f}°, psi={(psi):.2f}°, e={(e):.2f}°, bow={bow:.2f}")
 
-        return bow, target_line, dev, e # 一旦コメントアウト 911
+        return bow, target_line, dev, e
 
 def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
           prev_e2=[0.0], 
@@ -305,9 +306,9 @@ def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
           prev_time2=[None],prev_time3=[None],prev_time4=[None]):
     distance = (dist1 + dist2) / 2.0
     dist_center = dist2 - dist1
-    dist_center= -1.0*dist_center # こちらに都合良く停止させるための処理
+    dist_center= -1.0*dist_center # こちらに都合良く停止させるための処理911
     if step=="tracking":
-        # 偏差 e = 距離 - 目標距離(1m)
+        # 偏差 e = 距離 - 目標切り替え位置距離(1.3m)
         e_stop = distance - 1.3
 
         # 時間差 dt
@@ -332,12 +333,9 @@ def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
         if e_stop < 0.1:
             step="berth"
 
-        # return step, stbd, port  # 一旦コメントアウト 911
-    
-
     if step=="berth":
         #--==forward、前方向==--
-        # 偏差 e = 距離 - 目標距離(1m)
+        # 偏差 e = 距離 - 目標停止距離(1m)
 
         # 時間差 dt
         now = time.time()
@@ -358,7 +356,7 @@ def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
         f_port = 30 * pid_out
 
         # --==right and left 横方向,rl==--
-        e_stop = distance - 1.5
+        e_stop = distance - 1.0
         # 時間差 dt
         now = time.time()
         dt = now - prev_time4[0] if prev_time4[0] is not None else 0.1
@@ -371,8 +369,8 @@ def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
 
         # PID制御出力
         pid_out = Kp * e_stop + Kd * derivative5 #+ Ki * integral4[0]
-        rl_stbd = +40 * pid_out
-        rl_port = -40 * pid_out
+        rl_stbd = -40 * pid_out
+        rl_port = +40 * pid_out
 
         # 縦方向の記録用
         # stbd = f_stbd 
@@ -389,7 +387,6 @@ def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
         distance = (dist1 + dist2) / 2.0
         stbd = int(max(-50, min(50, stbd)))
         port = int(max(-50, min(50, port)))
-        # return step,stbd,port # 一旦コメントアウト 911
     print(f"横e:{e_stop:.2f}m, 前後:{dist_center:.2f}m, スラスター出力stbd:{stbd}, port:{port}")
     return step,stbd,port,e_stop,dist_center
 
@@ -811,43 +808,43 @@ def main(opt: argparse.Namespace):
                 twist = pose_cam.twist
                 linear_vel = twist[:3]
                 angular_vel = twist[3:]
-                print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
+                # print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
                 velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
                 # print(f"3方向合成速度: {velocity:.2f} [m/s]")
                 #print(f"----------------------------------------------------")
 
                 # =====---ここに制御を入れましょうスタート---======
 
-                # if cntrl==True:
+                if cntrl==True:
 
-                # 制御状態変数
-                prev_e_theta = 0.0
-                prev_time_control = time.time()
-                # =====---追従制御用のパラメーターここまで---=====
+                    # 制御状態変数
+                    prev_e_theta = 0.0
+                    prev_time_control = time.time()
+                    # =====---追従制御用のパラメーターここまで---=====
 
-                # ライン情報（作成済みなら line_visualizer にターゲットが入っている）
-                if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
-                    #ライン追従制御
+                    # ライン情報（作成済みなら line_visualizer にターゲットが入っている）
+                    if getattr(line_visualizer, "target1_abs", None) is not None and getattr(line_visualizer, "target2_abs", None) is not None:
+                        #ライン追従制御
 
-                    L1 = line_visualizer.mid
-                    L2 = line_visualizer.end
+                        L1 = line_visualizer.mid
+                        L2 = line_visualizer.end
 
-                    # ship_pos を world-frame の (x,z) にする
-                    ship_pos = (translation.get()[0], translation.get()[2]) #船のx,z座標
-                    zed_euler = cam_w_pose.get_euler_angles()
-                    camera_yaw=math.degrees(zed_euler[2]) #弧度法に変換
-                    psi = camera_yaw - (current_angle - 90.0) #弧度法で計算、psiはカメラ角度-サーボモータ角度(-90で正面)
+                        # ship_pos を world-frame の (x,z) にする
+                        ship_pos = (translation.get()[0], translation.get()[2]) #船のx,z座標
+                        zed_euler = cam_w_pose.get_euler_angles()
+                        camera_yaw=math.degrees(zed_euler[2]) #弧度法に変換
+                        psi = camera_yaw - (current_angle - 90.0) #弧度法で計算、psiはカメラ角度-サーボモータ角度(-90で正面)
 
-                    # スラスター計算用関数
-                    step, stbd,port,e_stop,dist_center= stern(step, dist1,dist2)
-                    bow,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
-                    # print("distance={:.3f} stbd={} port={}".format(e_distance, stbd, port))
+                        # スラスター計算用関数
+                        step, stbd,port,e_stop,dist_center= stern(step, dist1,dist2)
+                        bow,theta,dev,e_= bow_thruster(step,ship_pos,psi, (L1[0], L1[2]), (L2[0], L2[2]),target1_abs, target2_abs)
+                        # print("distance={:.3f} stbd={} port={}".format(e_distance, stbd, port))
 
-                    # # 平均化フィルター
-                    # bow = int((bow_ + bow_pre) / 2)
-                    # bow_pre = bow_
-                    
-                    send_udp(0.7*port, 0.7*stbd, bow)  # 送信
+                        # # 平均化フィルター
+                        # bow = int((bow_ + bow_pre) / 2)
+                        # bow_pre = bow_
+                        
+                        send_udp(0.7*port, 0.7*stbd, bow)  # 送信
                 # =====---ここに制御を入れましょう終了---======
 
                 # =====---slamログ出力用---=====
@@ -919,7 +916,10 @@ def main(opt: argparse.Namespace):
         if video_writer is not None:
             video_writer.release()
         zed.close()
-        # line_visualizer.close() # ラインcsvファイルの終了
+        try:
+            line_visualizer.close()
+        except: # ラインcsvファイルの終了
+            print("line csv file was not created.")
         csv_file.close()
         fin_servo = 90
         ser.write(f"{fin_servo}\n".encode())
