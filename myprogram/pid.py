@@ -1,8 +1,6 @@
-# 1112 pid完成、追従、着桟ok
-# ちゃんと前後方向や横方向の着桟で制御を行いましょう、の実装をします
-# 1126 それぞれ積分項の配列を分けました
-# 1209 ログファイルがばらけるので修正
 # 1216 一旦コメントアウトについて 911で検索せよ
+# 0107 録画機能を追加
+# 速度をとれるようにした、poseの座標系をworldとcameraで分けた
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -26,12 +24,12 @@ ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
 
 # ===== UDP設定 =====
 def send_udp(port,stbd,bow):
-    ip = "255.255.255.255"
+    ip = "192.168.0.200"
     # port = 8888 # 名前空間がportでバッティングするため
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1) 
     try:
-        message = f"$CO1,{int(stbd)},{int(port)},0,{int(bow)},*"
+        message = f"$CO1,{int(-stbd)},{int(port)},0,{int(bow)},*"
         udp_socket.sendto(message.encode('utf-8'), (ip, 8888))
         print(message)
     except Exception as e:
@@ -111,7 +109,7 @@ class LineVisualizer:
                 "", "", "",
                 "", "",
                 "", "", "", # ここからはspace分を確保
-                "", "",
+                "", "", "",
                 timestamp,
                 1,                # point_index
                 midpoint[0], midpoint[1], midpoint[2]
@@ -126,7 +124,7 @@ class LineVisualizer:
                 "", "", "",
                 "", "",
                 "", "", "", # ここからはspace分を確保
-                "", "",
+                "", "", "",
                 timestamp,
                 2,                # point_index
                 camera_pos[0], camera_pos[1], camera_pos[2]
@@ -173,12 +171,12 @@ def log_csv(zed, viewer):
     csv_file = open(csv_path, "w", newline="")
     csv_writer = csv.writer(csv_file)
     csv_writer.writerow(["step","x", "y", "z", "roll", "pitch", "yaw","stbd","port","bow", "distance","ship_yaw","dev","theta","e",
-                         "date_time","e_stop","dist_center","space4","space5",
+                         "date_time","e_stop","dist_center","vx","vy","vz",
                          "stanp","point_index", "line_x", "line_y", "line_z"]) # ヘッダー行
 
     line_visualizer = LineVisualizer(zed, viewer, gui=True, csv_writer=csv_writer)
 
-    return csv_file, csv_writer, line_visualizer
+    return csv_file, csv_writer, line_visualizer,time_date
 # =====---CSVログ、slam用---=====
 
 def wrap_to_180(a):
@@ -248,11 +246,12 @@ def bow_thruster(
         prev_e1[0] = e
 
         # === 8. PID制御出力 ===
-        pid_out = Kp * e + Kd * derivative0 # + Ki * integral[0]
+        pid_out = Kp * e + Kd * derivative0 + Ki * integral1[0]
 
         # === 9. バウスラスター出力 ===
-        bow = 100.0 * pid_out
+        bow = 30 * pid_out
         bow = max(-100 ,min(100, bow))  # 制限 [-100, 100]%
+        # bow = -bow
         bow=int(bow)
 
         # === 10. デバッグ用出力 ===
@@ -289,10 +288,10 @@ def bow_thruster(
         prev_e1[0] = e
 
         # === 5. PID出力 ===
-        pid_out = Kp * e + Kd * derivative1 #+ Ki * integral[0] #pid項
+        pid_out = Kp * e + Kd * derivative1 + Ki * integral1[0] #pid項
 
         # === 6. バウスラスター出力（制限付き）===
-        bow = 70.0 * pid_out
+        bow = 50 * pid_out
         bow = int(max(-70, min(70, bow)))
 
         # === 7. デバッグ出力 ===
@@ -300,7 +299,7 @@ def bow_thruster(
 
         return bow, target_line, dev, e # 一旦コメントアウト 911
 
-def stern(step,dist1,dist2,Kp=1, Ki=0.02, Kd=0.1,
+def stern(step,dist1,dist2,Kp=0.5, Ki=0.02, Kd=0.2,
           prev_e2=[0.0], 
           integral2=[0.0],integral3=[0.0],integral4=[0.0],
           prev_time2=[None],prev_time3=[None],prev_time4=[None]):
@@ -325,10 +324,10 @@ def stern(step,dist1,dist2,Kp=1, Ki=0.02, Kd=0.1,
         pid_out = Kp * e_stop + Kd * derivative3 + Ki * integral2[0]
 
         # スラスター出力
-        stbd = 100.0 * pid_out
-        port = 100.0 * pid_out
-        stbd = int(max(-100, min(100, stbd)))
-        port = int(max(-100, min(100, port)))
+        stbd = 40.0 * pid_out
+        port = 40.0 * pid_out
+        stbd = int(max(-100, min(50, stbd)))
+        port = int(max(-100, min(50, port)))
         print(f"距離{e_stop}m")
         if e_stop < 0.1:
             step="berth"
@@ -355,11 +354,11 @@ def stern(step,dist1,dist2,Kp=1, Ki=0.02, Kd=0.1,
         Ki_=0.2
         Kd_=0.1
         pid_out = Kp_ * dist_center + Kd_ * derivative4 # + Ki_ * integral3[0]
-        f_stbd = 50 * pid_out
-        f_port = 50 * pid_out
+        f_stbd = 30 * pid_out
+        f_port = 30 * pid_out
 
         # --==right and left 横方向,rl==--
-        e_stop = distance - 0.8
+        e_stop = distance - 1.5
         # 時間差 dt
         now = time.time()
         dt = now - prev_time4[0] if prev_time4[0] is not None else 0.1
@@ -372,8 +371,8 @@ def stern(step,dist1,dist2,Kp=1, Ki=0.02, Kd=0.1,
 
         # PID制御出力
         pid_out = Kp * e_stop + Kd * derivative5 #+ Ki * integral4[0]
-        rl_stbd = -50 * pid_out
-        rl_port = +50 * pid_out
+        rl_stbd = +40 * pid_out
+        rl_port = -40 * pid_out
 
         # 縦方向の記録用
         # stbd = f_stbd 
@@ -388,8 +387,8 @@ def stern(step,dist1,dist2,Kp=1, Ki=0.02, Kd=0.1,
         port = f_port + rl_port
 
         distance = (dist1 + dist2) / 2.0
-        stbd = int(max(-100, min(100, stbd)))
-        port = int(max(-100, min(100, port)))
+        stbd = int(max(-50, min(50, stbd)))
+        port = int(max(-50, min(50, port)))
         # return step,stbd,port # 一旦コメントアウト 911
     print(f"横e:{e_stop:.2f}m, 前後:{dist_center:.2f}m, スラスター出力stbd:{stbd}, port:{port}")
     return step,stbd,port,e_stop,dist_center
@@ -533,6 +532,7 @@ def main(opt: argparse.Namespace):
     objects = sl.Objects()
     image_left = sl.Mat()
     cam_w_pose = sl.Pose()
+    pose_cam   = sl.Pose() #速度取るように別途用意
     image_scale = (display_resolution.width/camera_config.resolution.width,display_resolution.height/camera_config.resolution.height)
     
     runtime = sl.RuntimeParameters()
@@ -551,7 +551,7 @@ def main(opt: argparse.Namespace):
     pose_data = sl.Transform()
 
     # =====---CSVログ、slam用---=====
-    csv_file, csv_writer, line_visualizer = log_csv(zed, viewer)
+    csv_file, csv_writer, line_visualizer,file_names = log_csv(zed, viewer)
     # =====---CSVログ、slam用---=====
 
     text_translation = ""
@@ -605,7 +605,10 @@ def main(opt: argparse.Namespace):
 
     step="tracking" # 制御ステップ管理用変数
 
-    try: 
+    # 録画用変数
+    video_writer = None
+    video_initialized = False
+    try:
         while True:
             if not opt.disable_gui:
                 if not viewer.is_available():
@@ -648,6 +651,23 @@ def main(opt: argparse.Namespace):
                 zed.retrieve_image(image_left, sl.VIEW.LEFT, sl.MEM.CPU)
                 image_ocv = image_left.get_data()
                 image_ocv = cv2.cvtColor(image_ocv, cv2.COLOR_RGBA2RGB) 
+
+                if not video_initialized:
+                    height, width = image_ocv.shape[:2]
+                    os.makedirs("./logs", exist_ok=True)
+                    video_path = os.path.join("./logs", f"yolo_{file_names}.mp4")
+
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    fps = 10
+
+                    video_writer = cv2.VideoWriter(
+                        video_path,
+                        fourcc,
+                        fps,
+                        (width, height)
+                    )
+                    video_initialized = True
+                
 
                 # print(f"zed_euler:{math.degrees(cam_w_pose.get_euler_angles()[1]):.2f}")
 
@@ -787,10 +807,11 @@ def main(opt: argparse.Namespace):
                     # =====--- サーボモーターPID制御 ---======
 
                 # 線形速度用のやつ
-                twist = cam_w_pose.twist
+                zed.get_position(pose_cam,   sl.REFERENCE_FRAME.CAMERA) #座標系をworldからcameraに変更、速度取得のため
+                twist = pose_cam.twist
                 linear_vel = twist[:3]
                 angular_vel = twist[3:]
-                # print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
+                print(f"線形速度: vx={linear_vel[0]:.2f}, vy={linear_vel[1]:.2f}, vz={linear_vel[2]:.2f} [m/s]")
                 velocity=math.sqrt(linear_vel[0]**2 + linear_vel[1]**2 + linear_vel[2]**2)
                 # print(f"3方向合成速度: {velocity:.2f} [m/s]")
                 #print(f"----------------------------------------------------")
@@ -826,12 +847,12 @@ def main(opt: argparse.Namespace):
                     # bow = int((bow_ + bow_pre) / 2)
                     # bow_pre = bow_
                     
-                    send_udp(port, stbd, bow)  # 送信
+                    send_udp(0.7*port, 0.7*stbd, bow)  # 送信
                 # =====---ここに制御を入れましょう終了---======
 
                 # =====---slamログ出力用---=====
                 rotation = cam_w_pose.get_euler_angles()
-                nowtime = datetime.now().strftime("%Y%m%d_%H%M%S")
+                nowtime = datetime.now().strftime("%Y%m%d_%H%M%S.%f")[:-1] #100ms
                 # ログ出力
                 csv_writer.writerow([
                     step,
@@ -851,8 +872,13 @@ def main(opt: argparse.Namespace):
                     e_, #ここまではspace追加前に作ったもの、追加でログを記録するのは以下になる予定
                     nowtime,
                     e_stop,
-                    dist_center
+                    dist_center,
+                    linear_vel[0], # 線速度の測定、xyzの順
+                    linear_vel[1],
+                    linear_vel[2],
                 ])
+                if video_initialized:
+                    video_writer.write(image_ocv)
                 # print(f"x={translation.get()[0]:.3f} y={translation.get()[1]:.3f} z={translation.get()[2]:.3f}, roll={rotation[0]:.2f}, pitch={rotation[1]:.2f}, yaw={rotation[2]:.2f} | stbd={stbd} port={port} bow={bow}")
                 # print("bow={}".format(bow))
                 # =====---slamログ出力用---=====
@@ -864,8 +890,8 @@ def main(opt: argparse.Namespace):
                     if key == ord('q'):
                         quit = True
                         break
-                    # if key == ord('c'): # ここコメントアウト、制御ここからはネストをネストを一つ上にあげた
-                    #     cntrl=True                   
+                    if key == ord('c'): # ここコメントアウト、制御ここからはネストをネストを一つ上にあげた
+                        cntrl=True                   
                 # ----物体検出の描画
 
             else : 
@@ -881,17 +907,23 @@ def main(opt: argparse.Namespace):
             viewer.exit()
             zed.close()
             csv_file.close()
-            line_visualizer.close() # ラインcsvファイルの終了
+            try:
+                line_visualizer.close()
+            except: # ラインcsvファイルの終了
+                print("line csv file was not created.")
             print("csv,zed,slamの終了")
 
     except KeyboardInterrupt: # Ctrl+Cで終了
         print("\n[INFO] Ctrl+C detected. Stopping safely...")
     finally:
+        if video_writer is not None:
+            video_writer.release()
         zed.close()
         # line_visualizer.close() # ラインcsvファイルの終了
         csv_file.close()
         fin_servo = 90
         ser.write(f"{fin_servo}\n".encode())
+        send_udp(0, 0, 0)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
