@@ -1,6 +1,7 @@
 # 0113 一旦コメントアウトについて 911で検索せよ
 # 0107 録画機能を追加
 # 速度をとれるようにした、poseの座標系をworldとcameraで分けた
+# minimun_distanceを追加 20260125
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -24,8 +25,8 @@ ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
 
 # ===== UDP設定 =====
 def send_udp(port,stbd,bow):
-    # ip = "192.168.0.200"
-    ip="255.255.255.255"
+    #ip = "192.168.0.200"
+    ip= "255.255.255.255"
     # port = 8888 # 名前空間がportでバッティングするため
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1) 
@@ -207,7 +208,7 @@ def bow_thruster(
         - 船位置 ship_pos
         - cd: ルックアヘッド距離（固定0.5m）
         """
-        Kp=0.01 # 比例ゲイン
+        Kp=0.005 # 比例ゲイン
         Ki=0.0005 # 積分ゲイン
         Kd=0.008 # 微分ゲイン
 
@@ -251,7 +252,7 @@ def bow_thruster(
         pid_out = Kp * e + Kd * derivative0 + Ki * integral1[0]
 
         # === 9. バウスラスター出力 ===
-        bow = 50 * pid_out
+        bow = 70 * pid_out
         bow = max(-100 ,min(100, bow))  # 制限 [-100, 100]%
         bow=int(bow)
 
@@ -292,7 +293,7 @@ def bow_thruster(
         pid_out = Kp * e + Kd * derivative1 # + Ki * integral1[0] #pid項、i項一旦コメントアウト 911
 
         # === 6. バウスラスター出力（制限付き）===
-        bow = 50 * pid_out
+        bow = 70 * pid_out
         bow = int(max(-70, min(70, bow)))
 
         # === 7. デバッグ出力 ===
@@ -439,7 +440,8 @@ def main(opt: argparse.Namespace):
     # Create a InitParameters object and set configuration parameters
     init_params = sl.InitParameters(input_t=input_type, svo_real_time_mode=True)
     init_params.depth_mode = sl.DEPTH_MODE.NEURAL
-    init_params.depth_maximum_distance = 50
+    init_params.depth_maximum_distance = 25.0  # Set the maximum depth range to 25 meters
+    init_params.depth_minimum_distance = 0.15 # 追記、最小距離設定
     is_playback = opt.svo is not None and len(opt.svo) > 0 # Defines if an SVO is used
     init_params.coordinate_units = sl.UNIT.METER
     init_params.coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP
@@ -493,7 +495,7 @@ def main(opt: argparse.Namespace):
     # Setting custom OD runtime parameters
     detection_parameters_rt = sl.CustomObjectDetectionRuntimeParameters()
     # Default properties, apply to all object class
-    detection_parameters_rt.object_detection_properties.detection_confidence_threshold = 75 #物体検出閾値
+    detection_parameters_rt.object_detection_properties.detection_confidence_threshold = 55 #物体検出閾値
     # Specific properties, override the default properties
     props_dict = {
         1: sl.CustomObjectDetectionProperties(),
