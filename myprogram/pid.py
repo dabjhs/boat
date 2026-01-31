@@ -2,6 +2,7 @@
 # 0107 録画機能を追加
 # 速度をとれるようにした、poseの座標系をworldとcameraで分けた
 # minimun_distanceを追加 20260125
+# minimumでは対応できないため0.8m以下を排除
 import ogl_viewer.tracking_viewer as gl
 import pyzed.sl as sl
 import argparse
@@ -441,7 +442,7 @@ def main(opt: argparse.Namespace):
     init_params = sl.InitParameters(input_t=input_type, svo_real_time_mode=True)
     init_params.depth_mode = sl.DEPTH_MODE.NEURAL
     init_params.depth_maximum_distance = 25.0  # Set the maximum depth range to 25 meters
-    init_params.depth_minimum_distance = 0.15 # 追記、最小距離設定
+    # init_params.depth_minimum_distance = 1.0 # 追記、最小距離設定
     is_playback = opt.svo is not None and len(opt.svo) > 0 # Defines if an SVO is used
     init_params.coordinate_units = sl.UNIT.METER
     init_params.coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP
